@@ -194,14 +194,36 @@ def test_slashes_in_commands(home, command_list):
         if allowed or command == "date":
             assert result is None, command
         else:
-            assert "commands entry 3" in (result or "") and command not in result
+            assert "commands entry 3" in (result or "") and "skill folder" in result and command not in result
 
 
-def test_command_paths_that_depend_on_the_terminal_folder(home):
-    for word in ("skills/shop/run.py", "./run.py", "../run.py", "'~/run.py'", f"--file={home}/skills/run.py"):
-        command = f"python3 {word}"
-        rules = ToolRules(frozenset({"terminal"}), (), (command,), frozenset())
-        assert tool_policy.refusal("terminal", {"command": command}, rules, REQUEST, home, False, lambda path: False)
+def test_relative_command_paths_are_checked_again_at_each_call(home, monkeypatch):
+    monkeypatch.chdir(home)
+    work = home / "work folder"
+    work.mkdir()
+    (home / "alias").symlink_to(work)
+    commands = ("run.py", "./run.sh", "python3 alias/run.py", "cat 'work folder/run.py'", f"tool --x='{work}/run.py'")
+    rules = ToolRules(frozenset({"terminal"}), (), commands, frozenset())
+
+    def check(command):
+        return tool_policy.refusal("terminal", {"command": command}, rules, REQUEST, home, False, lambda path: False)
+
+    assert not any(map(check, commands))
+    (work / "SKILL.md").touch()
+    assert all(map(check, commands[2:]))
+    monkeypatch.chdir(work)
+    assert all(map(check, commands))
+
+
+def test_non_paths_and_unreadable_relative_arguments(home):
+    (home / "locked").mkdir(mode=0)
+    try:
+        for word in ("locked/arg", "/a" + "b" * 4096 + "/arg", "/one\0two/arg"):
+            command = f"python3 /srv/report.py '{word}'"
+            rules = ToolRules(frozenset({"terminal"}), (), (command,), frozenset())
+            assert tool_policy.refusal("terminal", {"command": command}, rules, REQUEST, home, False, lambda path: False) is None
+    finally:
+        (home / "locked").chmod(0o700)
 
 
 def test_a_home_that_the_shell_would_split(home):

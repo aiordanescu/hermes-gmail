@@ -129,7 +129,8 @@ async def reaches(store, gmail_id, *states):
 
 def ctx(chat="agent@example.com", thread="t", sender=ALICE, platform="gmail", home=None, fork=""):
     origin = SimpleNamespace(platform=platform, chat_id=chat, thread_id=thread, user_id=sender)
-    return SimpleNamespace(session=SimpleNamespace(origin=origin, fork_origin=fork), services=SimpleNamespace(profile_home=home))
+    services = SimpleNamespace(profile_home=home, host_settings={})
+    return SimpleNamespace(session=SimpleNamespace(origin=origin, fork_origin=fork), services=services)
 
 
 def of(message, home):
@@ -908,6 +909,8 @@ def test_the_tool_guard(gmail, make, store, tmp_path, monkeypatch):
             seen[message.user_id] = [name for name in ("terminal", "memory", "skill_manage", "web_search", "write_file")
                                      if propose(here, name, command="date") is None]
             if message.user_id == ALICE:
+                here.services.host_settings["terminal.cwd"] = str(tmp_path / "skills/shop")
+                seen["cwd"] = propose(here, command="date")
                 with monkeypatch.context() as patch:
                     patch.setattr(module.tool_policy, "refusal", lambda *args: 1 / 0)
                     seen["broken"] = propose(here, command="date")
@@ -923,6 +926,7 @@ def test_the_tool_guard(gmail, make, store, tmp_path, monkeypatch):
             for sender in (BOB, "eve@example.net", ""):
                 assert propose(ctx(sender=sender, home=tmp_path, fork="background_review"), "memory")
         assert seen[ALICE] == ["terminal", "memory"] and seen[BOB] == ["web_search"]
+        assert "skill folder" in seen["cwd"]
         assert seen["broken"] == "This tool is not available for email." and seen["elsewhere"] is None
         assert propose(ctx(home=tmp_path), command="date")  # no longer connected
     asyncio.run(run())
@@ -1319,8 +1323,19 @@ def test_connect_checks_command_paths(make, command_list):
                 return
         assert not await host.connect(adapter)
         [(reason, retryable)] = host.failures
-        assert not retryable and "tools.commands entry 3" in reason and commands[-1] not in reason
+        assert not retryable and "tools.commands entry 3" in reason and "skill folder" in reason and commands[-1] not in reason
     asyncio.run(run())
+
+
+def test_terminal_folder_in_a_skill_of_the_routed_profile(make, tmp_path):
+    work = tmp_path / "shop/scripts"
+    work.mkdir(parents=True)
+    (work.parent / "SKILL.md").touch()
+    a_profile(tmp_path, gateway={"multiplex_profiles": True, "profile_routes": [ORDINARY]}, terminal={"cwd": str(work)})
+    host = Host()
+    assert not asyncio.run(host.connect(make(profile="mail", tools={
+        "allow": ["terminal"], "commands": ["python3 run.py"]})))
+    assert "tools.commands entry 1" in host.failures[0][0] and "skill folder" in host.failures[0][0]
 
 
 def test_connect_checks_a_missing_script_in_the_routed_profile(make, tmp_path):

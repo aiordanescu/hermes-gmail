@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 SOURCES = sorted((Path(__file__).resolve().parent.parent / "gmail").rglob("*.py"))
-ALLOWED = set("""ast asyncio base64 binascii collections contextlib contextvars dataclasses datetime email hashlib hermes_sdk
+ALLOWED = set("""ast asyncio base64 binascii collections contextlib contextvars dataclasses datetime email errno hashlib hermes_sdk
 html importlib ipaddress json logging math mimetypes os pathlib random re ruamel secrets shlex shutil sqlite3 sys threading time
 types typing unicodedata urllib.parse weakref""".split())
 FORBIDDEN = {"environ", "environb", "getenv", "getenvb", "get_secret", "expanduser", "Path.home", "system", "popen", "spawnv",

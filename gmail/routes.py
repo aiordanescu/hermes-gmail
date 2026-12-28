@@ -166,9 +166,7 @@ def _samples(settings: Settings, found: list) -> set[str]:
 
 def _skill_roots(home: Path) -> tuple[Path, ...]:
     """Like Hermes's skill_utils, but protect even folders that have yet to be created."""
-    skills = _load(home).get("skills", {})
-    if not isinstance(skills, dict):
-        raise ConfigError("skills must be a mapping so the gateway can check terminal rules")
+    skills = _read(home, "skills")
     roots = []
     for key in ("create_dir", "external_dirs"):
         raw = skills.get(key)
@@ -188,6 +186,8 @@ def _skill_roots(home: Path) -> tuple[Path, ...]:
                 path = os.path.expandvars(entry)
                 if path == "~" or path.startswith("~/"):
                     path = os.path.expandvars("${HOME}") + path[1:]
+                if key == "external_dirs" and "$" in path:
+                    continue  # Hermes skips entries with undefined variables.
                 if "$" in path or path.startswith("~") or not path:
                     raise ValueError
                 roots.append((home / path).resolve())
@@ -199,12 +199,12 @@ def _skill_roots(home: Path) -> tuple[Path, ...]:
 def check(settings: Settings, services: Services) -> list:
     """Return the routes for this connection. ConfigError when they are wrong for anybody the lists admit."""
     found = _routes(services)
-    roots = {}
+    folders = {}
     for sender in _samples(settings, found):
         target = home(settings, services, sender, found)
         rules = settings.tools_for(sender)
         if rules.scripts or rules.commands:
-            if target not in roots:
-                roots[target] = _skill_roots(target)
-            check_terminal(rules, target, roots[target])
+            if target not in folders:
+                folders[target] = _skill_roots(target), _read(target, "terminal").get("cwd")
+            check_terminal(rules, target, *folders[target])
     return found

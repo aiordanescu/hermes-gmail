@@ -978,8 +978,9 @@ def _tool_problem(ctx: HookContext, origin: SessionOrigin, event: ToolProposed) 
     turn = transport.turns.get(origin.thread_id)
     if turn is None or not turn.owns(event):
         return "This email is no longer open."
+    cwd = ctx.services.host_settings.get("terminal.cwd") if event.tool_name == "terminal" else None
     return tool_policy.refusal(event.tool_name, event.args, settings.tools_for(sender), turn.request_id,
-                               ctx.services.profile_home, writes, turn.has_file)
+                               ctx.services.profile_home, writes, turn.has_file, cwd)
 
 
 @plugin.on(tool_hooks.finished)

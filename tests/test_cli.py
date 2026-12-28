@@ -332,7 +332,15 @@ def test_external_skill_folders_in_commands(ctx, monkeypatch, value):
     assert result.status == 1 and "tools.commands entry 1" in result.text, result.text
 
 
-@pytest.mark.parametrize("value", ["${UNDEFINED_SKILLS_DIR}", [42], {"bad": True}])
+@pytest.mark.parametrize("section", ["skills:", "skills: {external_dirs: ['${UNDEFINED_SKILLS_DIR}/shared']}"])
+def test_unused_skill_folders_do_not_stop_commands(ctx, section):
+    from gmail import cli
+    (ctx.services.profile_home / "config.yaml").write_text(section)
+    ctx.services.extra["tools"] = {"allow": ["terminal"], "commands": ["date"]}
+    assert cli.check(ctx, {}).status == 0
+
+
+@pytest.mark.parametrize("value", [[42], {"bad": True}])
 def test_bad_skill_paths_only_matter_for_terminal_rules(ctx, value):
     from gmail import cli
     (ctx.services.profile_home / "config.yaml").write_text(json.dumps({"skills": {"external_dirs": value}}))

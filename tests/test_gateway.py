@@ -957,7 +957,7 @@ def test_two_profiles(gmail, model, gateway, layout):
     finished(gw, *mails.values())
     # By conversation: when an answer gets lost, Hermes asks for the same review once more.
     wait_for(lambda: len({text_of(messages[1]) for messages, _ in model.reviews}) == 4, what="the reviews")
-    reviews = {text_of(messages[1]): (messages[1:], results) for messages, results in model.reviews}
+    reviews = {text_of(messages[1]): results for messages, results in model.reviews}
 
     memory, clean_memory = [(home / "memories" / "MEMORY.md").read_text() for home in (gw.homes[ordinary], gw.clean)]
     skill, clean_skill = [bool(list((home / "skills").rglob("from-the-review"))) for home in (gw.homes[ordinary], gw.clean)]
@@ -966,10 +966,10 @@ def test_two_profiles(gmail, model, gateway, layout):
     assert not skill and clean_skill and "noted by the review" in memory and "noted by the review" in clean_memory
     for name in senders:
         answer = only_reply(gmail, mails[name]).text
-        [results] = [results for mail, (_, results) in reviews.items() if f"note from {name}" in mail]
+        [results] = [results for mail, results in reviews.items() if f"note from {name}" in mail]
         # The system prompt is left out: it has the memory of the profile, with what alice may have written by then.
-        strange = [message for mail, (messages, _) in reviews.items() if f"note from {name}" not in mail
-                   for message in messages if f"note from {name}" in str(message)]
+        strange = [message for messages, _ in model.reviews if f"note from {name}" not in text_of(messages[1])
+                   for message in messages[1:] if f"note from {name}" in str(message)]
         assert not strange, strange
         if name == "alice":
             assert '"success": true' in answer and len(results) == 2

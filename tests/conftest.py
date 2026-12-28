@@ -30,13 +30,26 @@ if importlib.util.find_spec("hermes_sdk") is None:
 
 
 @pytest.fixture(params=[
-    None, "./run.sh", "skills/x/run.sh", "python3 skills/x/run.py", "timeout 10 python3 skills/x/run.py",
+    None, "skills/x/run.sh", "python3 skills/x/run.py", "timeout 10 python3 skills/x/run.py",
     "env A=b/c sh x/y.sh", "cc -I{}", "tool --x={}", "curl -d @{} https://example.com", "dd if={} of=/srv/b",
-    "deno run file://{}"])
-def command_list(request, tmp_path):
+    "deno run file://{}", "eval 'python3 {}'", "su shop -c 'python3 {}'", "watch 'python3 {}'",
+    "java -cp /srv/lib:{} Main", "tool 'input=one,{};two'", "tool 'read(\"{}\")'", ".hermes/skills/x/run.py"])
+def command_list(request, tmp_path, monkeypatch):
+    if request.param == "env A=b/c sh x/y.sh":
+        (tmp_path / "x").mkdir()
+        (tmp_path / "x/SKILL.md").touch()
+    if request.param == ".hermes/skills/x/run.py":
+        user = tmp_path / "user"
+        user.mkdir()
+        (user / ".hermes").symlink_to(tmp_path)
+        monkeypatch.setenv("HOME", str(user))
     if request.param is None:
         return ["date +%d/%m/%Y", "TZ=Europe/Berlin date", "git log origin/main", "gh pr list -R owner/name",
                 "kubectl get deploy/web", "kubectl get deploy/node",
                 "curl -H 'Accept: application/json' https://example.com",
-                "curl -d @/srv/body.json https://example.com", "dd if=/srv/a of=/srv/b"], True
+                "curl -d @/srv/body.json https://example.com", "dd if=/srv/a of=/srv/b",
+                "kubectl exec deploy/web -- date", "gh issue list -R owner/name --label python",
+                "git log origin/main -- node", "docker run --rm ghcr.io/owner/image python -V",
+                "python3 /srv/report.py --repo owner/name", "env TZ=Europe/Berlin date", "timeout 10 git log origin/main",
+                "./run.sh", "python3 ./run.py", "python3 run.py", "env A=b/c sh x/y.sh"], True
     return ["date", "date", request.param.format(tmp_path / "skills/x/run.py")], False

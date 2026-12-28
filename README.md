@@ -357,8 +357,8 @@ Once the rules block skill edits for a mail, they stay blocked for that sender's
 and any folder with a `SKILL.md`. In a script path, `$HERMES_HOME` is the home of the profile running that mail.
 Other variables, pipes and wildcards are refused. With `request_id_flag` a script gets the same id for all calls of one mail, for example to limit paid searches. Approval prompts are answered with no, because nobody is there to approve.
 
-In `tools.commands`, arguments like `origin/main` are fine. Use absolute paths for programs and scripts, especially with interpreters and wrappers.
-The gateway refuses absolute paths through folders it can't read. It doesn't check each path in a list such as `java -cp /a:/b`.
+In `tools.commands`, the gateway checks paths in quotes and colon lists too. It refuses unreadable absolute paths.
+Relative paths like `./run.sh` work outside skill folders. The check can't follow `cd` or a program's own change of folder.
 
 ## One reply
 

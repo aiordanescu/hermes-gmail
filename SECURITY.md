@@ -52,13 +52,13 @@ The mail is framed as untrusted content for the model. That helps, but a model c
 - Approval prompts are always answered with no.
 - A mail can't run Hermes commands such as `/new`, and with `no_memory_writes` Hermes writes nothing from it into its memory or skills.
 
-**Keep terminal scripts where mail cannot edit them.** `terminal` runs only the scripts and commands you list. The plugin checks script paths and absolute paths in exact commands, including links along the way.
+**Keep terminal scripts where mail cannot edit them.** `terminal` runs only the scripts and commands you list. The plugin checks paths and links, including paths in quoted commands and colon lists.
 Startup and `hermes gmail check` rule out the profile's `skills` folder, `skills.create_dir`, `skills.external_dirs` and folders with a `SKILL.md`, even with skill edits off.
 Each call checks `skills` and `SKILL.md` again. Absolute paths through folders the gateway can't read are refused.
 
-A slash in a relative path is refused for the program itself and in commands with a known interpreter or wrapper. Other arguments can contain slashes.
-Bare names depend on the working folder or `PATH`. The plugin doesn't inspect lists of paths joined with a colon, such as `java -cp /a:/b`.
-Use absolute paths and keep the terminal on the same filesystem as the gateway.
+For relative paths the plugin checks the running profile's `terminal.cwd` and `$HERMES_HOME`, the gateway's working folder and the user's home.
+It skips unreadable relative paths and can't follow `cd`, a program's own change of folder or `PATH` searches.
+Use absolute paths on the gateway's filesystem.
 The plugin cannot check what a program loads or stop another process replacing a file after the check.
 Only trust these scripts if you leave `write_file`, `patch`, `execute_code` and similar tools out of `tools.allow`, since they can let mail change the scripts too.
 
