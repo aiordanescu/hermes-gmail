@@ -8,15 +8,16 @@ out of reach of the whole Hermes process.
 import ast
 import hashlib
 import ipaddress
+import json
 import re
 import shlex
 import socket
 import unicodedata
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from importlib import import_module
 from pathlib import Path
 
-from .config import SIMPLE_COMMAND_RE, ScriptRule, ToolRules, expand_path
+from .config import FILE_TOOLS, SIMPLE_COMMAND_RE, ScriptRule, ToolRules, expand_path
 
 
 MEMORY_TOOLS = frozenset({"memory", "skill_manage"})
@@ -27,9 +28,10 @@ def request_id(gmail_id: str) -> str:
 
 
 def refusal(tool_name: str, args: Mapping[str, object], rules: ToolRules, request_id: str, hermes_home: Path,
-            writes_memory: bool) -> str | None:
+            writes_memory: bool, own_file: Callable[[Path], bool]) -> str | None:
     """Why the call is refused, in words the model can act on. None: it may run. ``writes_memory`` alone decides about
-    the tools that leave something behind for later sessions, whatever the rules list."""
+    the tools that leave something behind for later sessions, whatever the rules list. ``own_file`` says whether a file
+    came with the mail or was made for it."""
     if tool_name in MEMORY_TOOLS:
         return None if writes_memory else "Nothing from this sender's mail is kept, so memory and skills stay closed."
     if tool_name not in rules.allow:
@@ -38,7 +40,38 @@ def refusal(tool_name: str, args: Mapping[str, object], rules: ToolRules, reques
         return _terminal(args, rules, request_id, hermes_home)
     if tool_name == "browser_exec":
         return _browser(args, rules)
+    if tool_name in FILE_TOOLS and tool_name not in rules.local_files:
+        return _file(tool_name, args.get(FILE_TOOLS[tool_name]), own_file)
     return None
+
+
+# -- vision_analyze and video_analyze -----------------------------------------
+
+
+def _file(tool_name: str, source: object, own_file: Callable[[Path], bool]) -> str | None:
+    """They take a web address, a data: address or a path, and read any path that Hermes itself can read. What is a path
+    goes as in Hermes (tools/image_source.py): everything that does not begin like an address, in small letters."""
+    text = source.strip() if isinstance(source, str) else ""
+    if text.startswith(("http://", "https://", "data:")):
+        return None
+    path = Path(re.sub("^file://", "", text, flags=re.IGNORECASE))
+    try:
+        # A relative path, or one with a ~, is never one that we named.
+        if path.is_absolute() and own_file(path.resolve()):
+            return None
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return f"For email {tool_name} opens only the pictures of this mail, web addresses and new screenshots of the browser."
+
+
+def screenshot(result: object) -> Path | None:
+    """The file that a call of browser_exec has just made. Hermes names it only when it is newer than the call."""
+    try:
+        found = result if isinstance(result, Mapping) else json.loads(str(result))
+        path = (found.get("meta") or found).get("screenshot_path")
+        return Path(path).resolve() if path else None
+    except (ValueError, TypeError, AttributeError, OSError):
+        return None
 
 
 def _surplus(args: Mapping[str, object], known: set[str]) -> str:
@@ -68,7 +101,8 @@ def _terminal(args: Mapping[str, object], rules: ToolRules, request_id: str, her
         script = f"{hermes_home}{script.removeprefix('/HERMES_HOME')}"
     rule = _script_rule(script, rules.scripts, hermes_home) if program == "python3" else None
     if rule is None:
-        allowed = [*sorted(rules.commands), *(f"python3 {rule.path} ..." for rule in rules.scripts)]
+        scripts = (shlex.quote(str(expand_path(rule.path, hermes_home))) for rule in rules.scripts)
+        allowed = [*sorted(rules.commands), *(f"python3 {path} ..." for path in scripts)]
         return f"For email the terminal runs only: {'; '.join(allowed) or 'nothing'}."
     if rule.request_id_flag and not _has_request_id(words[1:], rule.request_id_flag, request_id):
         return f"Run the script with {rule.request_id_flag} {request_id}, exactly once."

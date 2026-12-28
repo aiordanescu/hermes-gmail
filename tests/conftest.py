@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(Path(__file__).parent)]
 
-for _name in [name for name in os.environ if name.upper().startswith(("GMAIL_", "GOOGLE_", "HERMES_"))]:
+for _name in [name for name in os.environ if name.upper().startswith(("GMAIL_", "GOOGLE_", "CLOUDSDK_", "PUBSUB_", "HERMES_"))]:
     del os.environ[_name]
 # Anything that is not on this machine goes to a closed port, whichever spelling a library reads.
 for _name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):

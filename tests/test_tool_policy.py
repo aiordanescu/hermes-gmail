@@ -14,10 +14,12 @@ def home(tmp_path):
     return tmp_path
 
 
-def refusal(tool, args, home, *, allow=("terminal", "browser_exec", "web_search"), writes_memory=False):
+def refusal(tool, args, home, *, allow=("terminal", "browser_exec", "web_search"), writes_memory=False,
+            local_files=()):
     scripts = (ScriptRule(str(home / "scripts/deals.py"), ""), ScriptRule("$HERMES_HOME/scripts/search.py", "--request-id"))
-    rules = ToolRules(frozenset(allow), scripts, frozenset({"date", "date -u"}), frozenset({"shop.example.net", "example.org"}))
-    return tool_policy.refusal(tool, args, rules, REQUEST, home, writes_memory)
+    rules = ToolRules(frozenset(allow), scripts, frozenset({"date", "date -u"}), frozenset({"shop.example.net", "example.org"}),
+                      frozenset(local_files))
+    return tool_policy.refusal(tool, args, rules, REQUEST, home, writes_memory, lambda path: path == home / "own.png")
 
 
 def test_request_id():
@@ -44,6 +46,35 @@ def test_only_the_switch_decides_about_memory(home, tool):
         assert refusal(tool, {}, home, allow=allow, writes_memory=False)
         assert refusal(tool, {}, home, allow=allow, writes_memory=True) is None
     assert refusal("write_file", {}, home, writes_memory=True)
+
+
+# -- vision_analyze -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("tool, name", [("vision_analyze", "image_url"), ("video_analyze", "video_url")])
+def test_local_files(home, tool, name):
+    (home / "link.png").symlink_to("/etc/hosts")
+    home = home.resolve()
+    own = str(home / "own.png")
+
+    def opens(source, **options):
+        return refusal(tool, {name: source, "question": "?"}, home, allow=(tool,), **options) is None
+
+    for source in (own, f"file://{own}", f" FILE://{own} ", f"{home}/scripts/../own.png", "https://example.com/a.png",
+                   "http://example.com/a.png", "data:image/png;base64,AAAA"):
+        assert opens(source), source
+    for source in ("/etc/hosts", "file:///etc/hosts", f"{home}/other.png", f"{home}/link.png", "own.png", "~/own.png", "", None, 5,
+                   f"{own}/../other.png", "Data:image/x.png", "HTTPS:/x/../etc/hosts", "\0", f"{home}"):
+        assert not opens(source), source
+        assert opens(source, local_files=(tool,))
+
+
+@pytest.mark.parametrize("result, name", [
+    ('{"screenshot_path": "/tmp/a.png"}', "a.png"), ({"_multimodal": True, "meta": {"screenshot_path": "/tmp/b.png"}}, "b.png"),
+    ('{"output": "/tmp/a.png"}', ""), ("", ""), ("[1]", ""), ('{"screenshot_path": 5}', ""), (None, "")])
+def test_the_screenshot_of_a_call(result, name):
+    found = tool_policy.screenshot(result)
+    assert (found.name if found else "") == name
 
 
 # -- terminal -----------------------------------------------------------------
@@ -240,3 +271,16 @@ def test_blocked_hosts(home, code):
 def test_neighbours_of_blocked_hosts(home):
     for host in ("example.net", "other.example.net", "notexample.org", "my-example.org"):
         assert browser(f"goto_url('https://{host}/')", home) is None, host
+
+
+def test_the_script_in_a_refusal_works_in_the_turns_profile(home):
+    from gmail.config import load
+    rules = load({"address": "agent@example.com", "allow_from": ["alice@example.com"],
+                  "tools": {"allow": ["terminal"], "scripts": [{"path": "${HERMES_HOME}/scripts/a file.py"}]}},
+                 home / "profiles/mail").tools
+
+    def run(command):
+        return tool_policy.refusal("terminal", {"command": command}, rules, REQUEST, home, False, lambda path: False)
+
+    hint = run("pwd").partition("runs only: ")[2].partition(" ...")[0]
+    assert "profiles/mail" not in hint and run(hint) is None

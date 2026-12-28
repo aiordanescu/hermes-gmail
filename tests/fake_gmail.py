@@ -1,8 +1,9 @@
 """A Gmail mailbox on 127.0.0.1, with the token endpoint: the only part of Google these tests talk to.
 
     gmail = FakeGmail()
-    gmail.write_token(path)                       # a token file whose token_uri is this server
-    client = GmailClient(TokenSource(path, path), base_url=gmail.url)
+    hermes = RealHermes(gmail, home, monkeypatch)  # or StandIn(gmail), see sign_ins.py
+    hermes.sign_in()                              # a stored grant whose access token has run out
+    client = GmailClient(Account(lambda: hermes.services, "gmail"))
     gmail_id = gmail.deliver(text="Hello")        # from alice@example.com, passes authentication
     gmail.fail("/messages/send", status=503)      # the next send; times=None: until heal()
     gmail.fail("/messages/send", drop="after")    # sent, but the connection dies before the answer
@@ -11,13 +12,21 @@
 
 It behaves like Gmail where that matters here: a sent mail gets another Message-ID and keeps its X- headers, it joins a
 thread only when it refers to a mail in it, the metadata format has no body but a snippet, and history ids only grow.
+
+The server is also an HTTPS proxy: ``CONNECT gmail.googleapis.com:443`` ends here, with a certificate of a test CA. So
+the real sign-in code of Hermes can talk to the real host names. See ``proxy_env``.
 """
 
 import base64
+import functools
+import hashlib
 import json
 import re
+import select
 import socket
+import ssl
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -38,6 +47,45 @@ except ImportError:  # Hermes is not installed here. Only the adapter needs it, 
     sys.modules["gmail"] = _package
 
 PREFIX = "/gmail/v1/users/me"
+HOSTS = ("gmail.googleapis.com", "pubsub.googleapis.com", "oauth2.googleapis.com")
+CLIENT = {"GMAIL_OAUTH_CLIENT_ID": "client-1", "GMAIL_OAUTH_CLIENT_SECRET": "client-secret-1"}
+
+
+@functools.cache
+def certificates() -> Path:
+    """A folder with the CA of these tests and what it signed for Google's hosts."""
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    def make(name, issuer, signer, *extensions):
+        key = ec.generate_private_key(ec.SECP256R1())
+        now = datetime.datetime.now(datetime.timezone.utc)
+        subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, name)])
+        built = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer or subject)
+                 .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                 .not_valid_before(now - datetime.timedelta(1)).not_valid_after(now + datetime.timedelta(30)))
+        extensions += ((x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False),)
+        for extension, critical in extensions:
+            built = built.add_extension(extension, critical)
+        return key, built.sign(signer or key, hashes.SHA256())
+
+    usage = x509.KeyUsage(True, False, False, False, False, True, True, False, False)
+    ca_key, ca = make("Test CA", None, None, (x509.BasicConstraints(True, None), True), (usage, True))
+    key, cert = make(HOSTS[0], ca.subject, ca_key,  # macOS wants the purpose spelled out
+                     (x509.ExtendedKeyUsage([x509.ExtendedKeyUsageOID.SERVER_AUTH]), False),
+                     (x509.SubjectAlternativeName([x509.DNSName(host) for host in HOSTS]), False),
+                     (x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), False))
+    folder = Path(tempfile.mkdtemp(prefix="hermes-gmail-ca-"))
+    (folder / "ca.pem").write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+    (folder / "server.pem").write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                          serialization.NoEncryption()) + cert.public_bytes(serialization.Encoding.PEM))
+    # Hermes takes the CAs for the token endpoint from certifi. This goes into PYTHONPATH of a Hermes under test.
+    (folder / "sitecustomize.py").write_text(
+        "import certifi, os\ncertifi.where = lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ca.pem')\n")
+    return folder
 
 
 @dataclass
@@ -91,8 +139,13 @@ class FakeGmail:
         self.mails: dict[str, FakeMail] = {}  # in order of arrival
         self.calls: list[Call] = []
         self.watches: list[dict] = []
-        self.refresh_tokens = {"refresh-1"}
-        self.access_tokens: set[str] = set()
+        self.refresh_tokens = {"refresh-1", "pubsub-refresh-1"}
+        self.access_tokens: set[str] = set()  # one for Pub/Sub begins with "pubsub-" and is no good for Gmail
+        self.codes: dict[str, str] = {}  # of the browser sign-in, with the PKCE challenge
+        self.requests: list[str] = []  # every request as it came, for tests that look for what must not be there
+        self.strangers: list[str] = []  # other hosts that somebody wanted to reach through the proxy
+        self.pubsub = None  # a FakePubSub puts itself here
+        self.hidden: set[str] = set()  # "/threads" or "/messages": where sent mail does not show up yet
         self.rotate_to = ""  # the refresh token that the next refresh hands out
         self.on_call: Callable[[Call], None] = lambda call: None  # runs before a call is answered
         self._count, self._history_id, self._oldest_history = 0, 1000, 0
@@ -101,7 +154,6 @@ class FakeGmail:
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self._server.daemon_threads = True
         self.root = f"http://127.0.0.1:{self._server.server_port}"
-        self.url, self.token_uri = self.root + PREFIX, f"{self.root}/token"
         threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
 
     def close(self) -> None:
@@ -110,12 +162,10 @@ class FakeGmail:
 
     # -- For tests ----------------------------------------------------------
 
-    def write_token(self, path: Path, **changes) -> Path:
-        """A token file as google-auth writes it, with an access token that has run out."""
-        data = {"token": "old-access", "refresh_token": "refresh-1", "token_uri": self.token_uri,
-                "client_id": "client-1", "client_secret": "client-secret-1", "expiry": "2020-01-01T00:00:00Z"}
-        Path(path).write_text(json.dumps({k: v for k, v in (data | changes).items() if v is not None}))
-        return Path(path)
+    def proxy_env(self) -> dict[str, str]:
+        """What leads a Hermes under test here instead of to Google."""
+        return {name: self.root for name in ("HTTPS_PROXY", "https_proxy")} | {
+            "SSL_CERT_FILE": str(certificates() / "ca.pem")}
 
     def deliver(self, sender: str = "alice@example.com", subject: str = "Hello", text: str | None = "Hi there",
                 html: str | None = None, *, headers: Mapping[str, str | Iterable[str] | None] | None = None,
@@ -179,7 +229,7 @@ class FakeGmail:
         self._oldest_history = self._history_id
 
     def expire_access(self) -> None:
-        """Gmail answers 401 to every access token it gave out so far."""
+        """Google answers 401 to every access token it gave out so far."""
         self.access_tokens.clear()
 
     def bodies_read(self) -> list[Call]:
@@ -240,12 +290,22 @@ class FakeGmail:
     def _answer(self, call: Call, query: Mapping[str, list[str]], body: dict) -> dict:
         one = call.query
         if call.path == "/token":
-            if body.get("refresh_token") not in self.refresh_tokens:
+            if (body.get("client_id"), body.get("client_secret")) != tuple(CLIENT.values()):
+                raise _Refused(401, "invalid_client")
+            refresh, scope = body.get("refresh_token", ""), {}
+            if body.get("grant_type") == "authorization_code":
+                proof = base64.urlsafe_b64encode(hashlib.sha256(body.get("code_verifier", "").encode()).digest())
+                if self.codes.pop(body.get("code"), None) != proof.decode().rstrip("="):
+                    raise _Refused(400, "invalid_grant")
+                refresh = "refresh-1"
+                scope = {"refresh_token": refresh, "scope": "https://www.googleapis.com/auth/gmail.send "
+                                                            "https://www.googleapis.com/auth/gmail.readonly"}
+            if refresh not in self.refresh_tokens:
                 raise _Refused(400, "invalid_grant")
             self._count += 1
-            token = f"access-{self._count}"
+            token = f"{'pubsub-' * refresh.startswith('pubsub-')}access-{self._count}"
             self.access_tokens.add(token)
-            answer = {"access_token": token, "expires_in": 3599, "token_type": "Bearer"}
+            answer = {"access_token": token, "expires_in": 3599, "token_type": "Bearer"} | scope
             if self.rotate_to:
                 self.refresh_tokens = {self.rotate_to}
                 answer["refresh_token"], self.rotate_to = self.rotate_to, ""
@@ -273,6 +333,7 @@ class FakeGmail:
             after = re.search(r"after:(\d+)", one.get("q", ""))
             mails, more = self._page([m for m in reversed(self.mails.values())
                                       if set(query.get("labelIds", [])) <= set(m.labels)
+                                      and not ("/messages" in self.hidden and "SENT" in m.labels)
                                       and not {"SPAM", "TRASH"} & set(m.labels)
                                       and (not after or m.received_at > int(after[1]))], one)
             return ({"messages": [{"id": m.id, "threadId": m.thread_id} for m in mails]} if mails else {}) | more
@@ -281,7 +342,8 @@ class FakeGmail:
         kind, _, rest = call.path.lstrip("/").partition("/")
         wanted = [name.lower() for name in query.get("metadataHeaders", [])]
         if kind == "threads":
-            mails = [m for m in self.mails.values() if m.thread_id == rest]
+            mails = [m for m in self.mails.values() if m.thread_id == rest
+                     and not ("/threads" in self.hidden and "SENT" in m.labels)]
             if mails:
                 return {"id": rest, "messages": [self._resource(m, one, wanted) for m in mails]}
         gmail_id, _, attachment_id = rest.partition("/attachments/")
@@ -295,6 +357,13 @@ class FakeGmail:
         raise _Refused(404, "notFound")
 
     # -- HTTP ---------------------------------------------------------------
+
+    @staticmethod
+    @functools.cache
+    def _tls() -> ssl.SSLContext:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certificates() / "server.pem")
+        return context
 
     def _failure(self, path: str) -> _Failure | None:
         with self._lock:
@@ -316,6 +385,17 @@ class FakeGmail:
             def log_message(self, *args):
                 pass
 
+            def do_CONNECT(self):
+                host = self.path.partition(":")[0]
+                if host not in HOSTS:
+                    gmail.strangers.append(host)
+                    return self.send_error(403)
+                self.send_response(200)
+                self.end_headers()
+                self.connection = gmail._tls().wrap_socket(self.connection, server_side=True)
+                self.rfile, self.wfile = self.connection.makefile("rb"), self.connection.makefile("wb", 0)
+                self.close_connection = False
+
             def do_GET(self):
                 self._handle({})
 
@@ -326,14 +406,15 @@ class FakeGmail:
                              else json.loads(data or "{}"))
 
             def _handle(self, body):
+                gmail.requests.append(f"{self.command} {self.path}\n{self.headers}{json.dumps(body)}")
                 parts = urlsplit(self.path)
                 query = parse_qs(parts.query)
                 one = {key: values[0] for key, values in query.items()}
                 path = unquote(parts.path.removeprefix(PREFIX))
                 call = Call(self.command, path, one.get("format", ""), one)
                 gmail.calls.append(call)
+                failure = gmail._failure(path)  # first, because on_call may kill the caller and the test then heal()s
                 gmail.on_call(call)
-                failure = gmail._failure(path)
                 headers = {}
                 try:
                     if failure and failure.drop == "before":
@@ -343,8 +424,15 @@ class FakeGmail:
                     token = self.headers.get("Authorization", "").removeprefix("Bearer ")
                     if path != "/token" and token not in gmail.access_tokens:
                         raise _Refused(401, "authError")
-                    with gmail._lock:
-                        answer = gmail._answer(call, query, body)
+                    if path != "/token" and token.startswith("pubsub-") != path.startswith("/v1/"):
+                        raise _Refused(403, "insufficientPermissions")
+                    if path.startswith("/v1/"):
+                        answer = gmail.pubsub.answer(self.command, path, body, self._gone)
+                        if answer is None:
+                            return self._hang_up()
+                    else:
+                        with gmail._lock:
+                            answer = gmail._answer(call, query, body)
                     if failure and failure.status:
                         raise _Refused(failure.status, failure.reason)
                     status, answer = 200, _only(answer, one.get("fields", ""))
@@ -358,6 +446,12 @@ class FakeGmail:
                 if failure:
                     time.sleep(failure.delay)
                 self._reply(status, headers, json.dumps(answer).encode())
+
+            def _gone(self):
+                """Whether the caller hung up. Nobody sends a second request here before the first is answered."""
+                poll = select.poll()
+                poll.register(self.connection, select.POLLIN)
+                return bool(poll.poll(0))
 
             def _hang_up(self):
                 self.close_connection = True

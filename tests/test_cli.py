@@ -1,13 +1,14 @@
 """The commands against the fake Gmail. ``test_gateway.py`` runs them through ``hermes`` itself."""
 
-import functools
 import json
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from fake_gmail import FakeGmail
+import sign_ins
+from fake_gmail import CLIENT, FakeGmail
+from fake_pubsub import FakePubSub
 from harness import needs_hermes
 
 pytestmark = needs_hermes
@@ -21,13 +22,16 @@ def gmail():
 
 
 @pytest.fixture
-def ctx(gmail, tmp_path, monkeypatch):
-    from gmail import cli
-    monkeypatch.setattr(cli, "GmailClient", functools.partial(cli.GmailClient, base_url=gmail.url))
-    gmail.write_token(tmp_path / "google_token.json")
+def hermes(gmail, tmp_path, monkeypatch):
+    return sign_ins.make("hermes", gmail, tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def ctx(gmail, hermes, tmp_path, monkeypatch):
     extra = {"address": gmail.address, "allow_from": ["alice@example.com"]}
     services = SimpleNamespace(
-        data_dir=tmp_path / "data", profile_home=tmp_path, secrets={}, extra=extra,
+        data_dir=tmp_path / "data", profile_home=tmp_path, secrets=dict(CLIENT), extra=extra,
+        oauth=hermes.oauth, cli_prefix="hermes -p mail",
         profiles=SimpleNamespace(names=("default",), active="default"),
         settings=SimpleNamespace(platform=lambda name: SimpleNamespace(extra=extra)))
     return SimpleNamespace(services=services)
@@ -99,11 +103,105 @@ def test_check(ctx, gmail):
     assert "unknown setting: typo" in cli.check(ctx, {}).text
 
 
-def test_check_without_a_sign_in(ctx, gmail):
+PUSH = {"watch_topic": "projects/example-project/topics/mail",
+        "subscription": "projects/example-project/subscriptions/mail"}
+
+
+def test_check_names_every_missing_sign_in(ctx, gmail, hermes):
+    from gmail import cli
+    hermes.sign_out()
+    gmail_line = "PROBLEM: No working sign-in for gmail. Run: hermes -p mail auth add gmail-platform:gmail"
+    assert cli.check(ctx, {}).text.splitlines()[0] == gmail_line
+    ctx.services.extra |= PUSH
+    result = cli.check(ctx, {})
+    assert result.status == 1 and result.text.splitlines()[:2] == [
+        gmail_line, "PROBLEM: No working sign-in for pubsub. Run: hermes -p mail auth add gmail-platform:pubsub"]
+    assert gmail.requests == []
+
+
+def test_check_with_a_revoked_sign_in(ctx, gmail):
     from gmail import cli
     gmail.refresh_tokens = set()
     result = cli.check(ctx, {})
-    assert result.status == 1 and "Cannot read the mailbox" in result.text and "refresh-1" not in result.text
+    assert result.status == 1 and "Run: hermes -p mail auth add gmail-platform:gmail" in result.text
+    assert "refresh-1" not in result.text
+
+
+def test_check_without_the_client(ctx, gmail, monkeypatch):
+    from gmail import cli
+    ctx.services.secrets.clear()
+    monkeypatch.delenv("GMAIL_OAUTH_CLIENT_ID")
+    result = cli.check(ctx, {})
+    assert result.status == 1 and gmail.requests == []
+    for name in CLIENT:
+        assert f"{name} is not set" in result.text
+
+
+def test_check_with_a_client_that_google_does_not_know(ctx, gmail, monkeypatch):
+    from gmail import cli
+    monkeypatch.setenv("GMAIL_OAUTH_CLIENT_SECRET", "another-secret")
+    monkeypatch.setattr(cli.GmailClient, "BACKOFF_SECONDS", (0.01,))
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "invalid_client" in result.text and "another-secret" not in result.text
+
+
+def test_check_with_a_sign_in_that_cannot_be_renewed(ctx, gmail, hermes):
+    from gmail import cli
+    hermes.sign_in(refresh_token="", access_token="access-x", seconds=3000)
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "within the hour" in result.text and "auth add gmail-platform:gmail" in result.text
+
+
+def test_check_of_push(ctx, gmail, hermes):
+    from gmail import cli
+    ctx.services.extra |= PUSH
+    bell = FakePubSub(gmail)
+    hermes.sign_in("pubsub", "pubsub-refresh-1")
+    store(ctx).set_meta("watch_expiry", str(int(time.time() + 86_400) * 1000))
+    assert cli.check(ctx, {}).status == 0, cli.check(ctx, {}).text
+    bell.viewer = False
+    result = cli.check(ctx, {})
+    assert result.status == 0 and "NOTE: The sign-in for pubsub may read messages of the subscription but not" in result.text
+    bell.fail(404)
+    assert "The Pub/Sub subscription does not work (not_found): the subscription does not exist" in cli.check(ctx, {}).text
+    bell.heal()
+    bell.viewer, bell.topic = True, "projects/example-project/topics/other"
+    assert "(wrong_topic)" in cli.check(ctx, {}).text and cli.check(ctx, {}).status == 1
+    assert bell.pulls == 0 and bell.acked == []
+
+
+def test_status_says_how_to_repair_push(ctx):
+    from gmail import cli
+    made = with_reply(ctx, "a")
+    command = "Run: hermes -p mail auth add gmail-platform:pubsub"
+    for state, words in {"bad_credentials": command, "wrong_topic": "another topic than watch_topic",
+                         "in_use": "another mailbox", "wrong_profile": "needs another profile"}.items():
+        made.set_meta("stream", state)
+        result = cli.status(ctx, {})
+        assert result.status == 1 and f"({state})" in result.text and words in result.text
+        assert (command in result.text) is (state == "bad_credentials")
+    made.set_meta("stream", "streaming_unchecked")
+    result = cli.status(ctx, {})
+    assert "NOTE: " in result.text and "not compared with watch_topic" in result.text and "Push" not in result.text
+
+
+def test_check_of_a_mailbox_in_the_default_profile(ctx, gmail):
+    """Hermes up to 1.1.2 cannot renew its sign-in once one gateway serves several profiles."""
+    from gmail import cli
+    home = ctx.services.profile_home
+    (home / "profiles" / "work").mkdir(parents=True)
+    assert cli.check(ctx, {}).text.count("another profile") == 0
+    (home / "profiles" / "work" / "config.yaml").write_text("{}")
+    ctx.services.profiles.names = ("default", "work")
+    result = cli.check(ctx, {})  # Hermes may switch it on at the next start
+    assert result.status == 0 and "NOTE: There is another profile" in result.text and "web server" in result.text
+    (home / "config.yaml").write_text("gateway: {multiplex_profiles: true}")
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "PROBLEM: Hermes up to 1.1.2 cannot renew" in result.text and "NOTE: There is another" not in result.text
+    ctx.services.profiles.active, ctx.services.profile_home = "work", home / "profiles" / "work"
+    assert "hermes -p default gateway" in cli.check(ctx, {}).text
+    (home / "config.yaml").write_text("[")
+    assert "cannot read config.yaml" in cli.check(ctx, {}).text
 
 
 def test_renew(ctx, gmail):
@@ -127,3 +225,81 @@ def test_resync(ctx, hours, code, noted):
     assert cli.resync(ctx, {"hours": hours}).status == 1  # no store
     made = store(ctx)
     assert (cli.resync(ctx, {"hours": hours}).status, made.meta("resync")) == (code, noted)
+
+
+def test_check_warns_about_a_named_launch_and_refuses_standalone(ctx):
+    from gmail import cli
+    home = ctx.services.profile_home / "profiles" / "mail"
+    home.mkdir(parents=True)
+    ctx.services.profiles.active, ctx.services.profile_home = "mail", home
+    result = cli.check(ctx, {})
+    assert result.status == 0 and "NOTE: Run the gateway in default" in result.text and "as a service" in result.text
+    (home / "config.yaml").write_text("gateway: {standalone: true}")
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "standalone" in result.text
+
+
+@pytest.mark.parametrize("previous, current", [("default", "mail"), ("mail", "default"), ("mail", "clean")])
+def test_check_finds_the_same_mailbox_in_another_store(ctx, previous, current):
+    from gmail import cli
+    from gmail.store import Store
+    root = ctx.services.profile_home
+    homes = {"default": root, "mail": root / "profiles/mail", "clean": root / "profiles/clean"}
+    ctx.services.profiles.active, ctx.services.profiles.names = current, tuple(homes)
+    ctx.services.profile_home = homes[current]
+    ctx.services.data_dir = homes[current] / "plugin-data/gmail-platform"
+    old = Store(homes[previous] / "plugin-data/gmail-platform/gmail.db")
+    old.bind("agent@example.com")
+    other = next(home for home in homes.values() if home not in (homes[current], homes[previous]))
+    Store(other / "plugin-data/gmail-platform/gmail.db").bind("other@example.com")
+    for new in (False, True):
+        if new:
+            store(ctx)
+        result = cli.check(ctx, {})
+        assert result.status == 0 and result.text.count("still has a store for this mailbox") == 1
+        assert f"NOTE: {previous} still has a store" in result.text
+
+
+def test_check_reads_the_current_top_level_routes(ctx):
+    from gmail import cli
+    root = ctx.services.profile_home
+    ctx.services.profile_home = root / "profiles/mail"
+    ctx.services.profiles.active = "mail"
+    ctx.services.extra["ignore_rules"] = True
+    route = {"platform": "gmail", "bot_profile": "mail", "profile": "default", "chat_id": "agent@example.com/clean"}
+    config = {"plugins": {"enabled": ["gmail-platform"]}, "gateway": {"multiplex_profiles": True, "profile_routes": [route]}}
+    for top, status in [(None, 0), ([], 1), ([route], 0)]:
+        (root / "config.yaml").write_text(json.dumps(config | {"profile_routes": top}))
+        assert cli.check(ctx, {}).status == status
+
+
+@pytest.mark.parametrize("target", ["default", "mail-clean"])
+def test_check_only_notes_a_different_version_in_a_routed_profile(ctx, target):
+    from gmail import cli
+    root = ctx.services.profile_home
+    ctx.services.profile_home = root / "profiles/mail"
+    ctx.services.profiles.active = "mail"
+    route = {"platform": "gmail", "bot_profile": "mail", "profile": target}
+    plugins = {"enabled": ["gmail-platform"]}
+    (root / "config.yaml").write_text(json.dumps({"plugins": plugins, "multiplex_profiles": True, "profile_routes": [route]}))
+    home = root if target == "default" else root / "profiles" / target
+    if home != root:
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text(json.dumps({"plugins": plugins}))
+    manifest = home / "plugins/gmail-platform/plugin.yaml"
+    for version in (None, "2.0.0", "[", "1.1.0"):
+        if version:
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text(f"name: gmail-platform\nversion: {version}\n")
+        result = cli.check(ctx, {})
+        assert result.status == 0 and "PROBLEM" not in result.text
+        if version == "1.1.0":
+            assert f"NOTE: {target} has" in result.text and f"hermes -p {target} plugins update gmail-platform" in result.text
+        else:
+            assert "plugins update" not in result.text
+
+
+def test_check_warns_even_if_the_second_profile_has_no_config_file(ctx):
+    from gmail import cli
+    ctx.services.profiles.names = ("default", "other")
+    assert "web server" in cli.check(ctx, {}).text

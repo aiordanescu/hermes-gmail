@@ -10,10 +10,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+PLUGIN = "gmail-platform"
 FALLBACK_TEXT = "Sorry, I could not work out an answer to this message. Please try again later."
 
 # Tools that only look things up: the web, the pictures of the message, the installed skills. Reading files and
 # earlier conversations is not among them, because whatever is read can end up in a web address or a reply.
+FILE_TOOLS = {"vision_analyze": "image_url", "video_analyze": "video_url"}  # and the argument that can be a path
 READING_TOOLS = frozenset({"web_search", "web_extract", "vision_analyze", "skills_list", "skill_view"})
 
 # One command without anything a shell would act on: plain words, '...', and "..." without $ ` or \.
@@ -36,6 +38,8 @@ _DOMAIN_RE = re.compile(_DOMAIN)
 _ADDRESS_RE = re.compile(r"(?=[^@]{1,64}@)[a-z0-9_'+&=-]+(?:\.[a-z0-9_'+&=-]+)*@" + _DOMAIN)
 _TOPIC_RE = re.compile(r"projects/[a-z0-9.:-]+/topics/[A-Za-z][\w.~+%-]{2,254}")
 _SUBSCRIPTION_RE = re.compile(r"projects/[a-z0-9.:-]+/subscriptions/[A-Za-z][\w.~+%-]{2,254}")
+# Settings of version 1, and which sign-in took their place.
+_GONE = {"token_file": "gmail", "client_secret_file": "gmail", "pubsub_credentials": "pubsub"}
 _REPLY_TO = (re.compile("sender|all"), "sender or all")
 _LANGUAGE_RE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?")
 _HOME_RE = re.compile(r"\$(?:HERMES_HOME|\{HERMES_HOME\})(?=/)")
@@ -43,6 +47,11 @@ _HOME_RE = re.compile(r"\$(?:HERMES_HOME|\{HERMES_HOME\})(?=/)")
 
 class ConfigError(ValueError):
     pass
+
+
+def sign_in_command(client: str, hermes: str = "hermes") -> str:
+    """What a person has to run to sign in. ``client`` is an id under ``oauth:`` in plugin.yaml."""
+    return f"{hermes} auth add {PLUGIN}:{client}"
 
 
 def plain_address(text: str) -> str:
@@ -72,6 +81,7 @@ class ToolRules:
     scripts: tuple[ScriptRule, ...]
     commands: frozenset[str]
     browser_blocked_hosts: frozenset[str]
+    local_files: frozenset[str] = frozenset()  # tools that may open any file, not only those of the mail
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,12 +100,8 @@ class Settings:
     address: str
     allow_from: frozenset[str]
     allowed_domains: frozenset[str]
-    token_file: Path
-    client_secret_file: Path
     watch_topic: str
     subscription: str
-    pubsub_mode: str
-    pubsub_file: Path | None
     poll_interval: int
     max_concurrency: int
     max_message_age: int
@@ -203,11 +209,11 @@ class _Section:
             raise self.error(key, "must be true or false")
         return value
 
-    def path(self, key: str, hermes_home: Path, default: str = "") -> Path | None:
-        text = self.text(key, default)
+    def path(self, key: str, hermes_home: Path) -> str | None:
+        text = self.text(key)
         if text and not expand_path(text, hermes_home).is_absolute():
             raise self.error(key, "must be an absolute path or start with $HERMES_HOME/")
-        return expand_path(text, hermes_home) if text else None
+        return text or None  # expand it in the profile that runs the turn
 
     def items(self, key: str) -> list[Any]:
         value = self.take(key, [])
@@ -279,7 +285,7 @@ def _tools(tools: _Section, hermes_home: Path) -> ToolRules:
         path = entry.path("path", hermes_home)
         if path is None:
             raise entry.error("path", "is missing")
-        scripts.append(ScriptRule(str(path), entry.matching(
+        scripts.append(ScriptRule(path, entry.matching(
             "request_id_flag", re.compile(r"--[a-z][a-z0-9-]+"), "a long option such as --request-id")))
         entry.done()
     commands = [text.strip() if isinstance(text, str) else "" for text in tools.items("commands")]
@@ -289,12 +295,17 @@ def _tools(tools: _Section, hermes_home: Path) -> ToolRules:
         tools.words("allow", lambda name: name if re.fullmatch(r"[\w.:-]+", name) else "",
                     "a tool name, no wildcards") or READING_TOOLS,
         tuple(scripts), frozenset(commands),
-        tools.words("browser_blocked_hosts", _plain_domain, "a host name such as shop.example.com"))
+        tools.words("browser_blocked_hosts", _plain_domain, "a host name such as shop.example.com"),
+        tools.words("local_files", lambda name: name if name in FILE_TOOLS else "", " or ".join(FILE_TOOLS)))
     tools.done()
     return rules
 
 
 def load(extra: Mapping[str, object], hermes_home: Path) -> Settings:
+    if gone := [key for key in _GONE if key in extra]:
+        commands = dict.fromkeys(sign_in_command(_GONE[key]) for key in gone)
+        raise ConfigError(f"{', '.join(gone)}: gone since version 2.0, because Hermes itself now signs in to Google."
+                          f" Remove it and run: {' and '.join(commands)}")
     # An empty list of who may write says "nobody", which is safe. Empty anywhere else is an error.
     top = _Section({key: value for key, value in extra.items() if not (
         str(key).startswith("_") or key in _HERMES_KEYS or key in ("allow_from", "allowed_domains") and value == [])})
@@ -316,13 +327,6 @@ def load(extra: Mapping[str, object], hermes_home: Path) -> Settings:
     subscription = top.matching("subscription", _SUBSCRIPTION_RE, "projects/<project>/subscriptions/<subscription>")
     if bool(topic) != bool(subscription):
         raise ConfigError("watch_topic and subscription must be set together, or neither for polling only")
-    pubsub = top.section("pubsub_credentials")
-    mode = pubsub.matching("mode", re.compile("adc|service_account|authorized_user"),
-                           "adc, service_account or authorized_user", "adc")
-    pubsub_file = pubsub.path("file", hermes_home)
-    if (mode == "adc") != (pubsub_file is None):
-        raise pubsub.error("file", f"{'does not go with' if mode == 'adc' else 'is required for'} this mode")
-    pubsub.done()
 
     senders = _senders(top, domains, hermes_home)
     fallback = top.texts("fallback")
@@ -331,9 +335,7 @@ def load(extra: Mapping[str, object], hermes_home: Path) -> Settings:
 
     settings = Settings(
         address=address, allow_from=allow_from, allowed_domains=domains,
-        token_file=top.path("token_file", hermes_home, "$HERMES_HOME/google_token.json"),
-        client_secret_file=top.path("client_secret_file", hermes_home, "$HERMES_HOME/google_client_secret.json"),
-        watch_topic=topic, subscription=subscription, pubsub_mode=mode, pubsub_file=pubsub_file,
+        watch_topic=topic, subscription=subscription,
         poll_interval=top.number("poll_interval_seconds", 900 if subscription else 300, 10, 86_400),
         max_concurrency=top.number("max_concurrency", 2, 1, 20),
         max_message_age=top.number("max_message_age_hours", 48, 1, 720) * 3600,

@@ -4,7 +4,7 @@ config.yaml ``platforms.gmail.extra`` holds the settings, see config.py. Two gat
 own lists (``allow_from``, ``allowed_domains``) are always in force and judge an authenticated sender from the headers
 alone; then Hermes's own gate judges the same address.
 
-Identity: the mailbox is the channel (``chat_id``), so one ``channel_overrides`` entry sets the model for every sender.
+Identity: the mailbox is the channel (``chat_id``), with a separate ``channel_overrides`` entry for each chat.
 Senders with ``ignore_rules`` have a channel of their own, which a route sends to a clean profile (routes.py). The
 person is ``user_id``. ``thread_id`` is a hash of the sender plus the Gmail thread, so each has a session of its own.
 
@@ -36,18 +36,18 @@ from hermes_sdk import (
     HookContext, Plugin, Services, SessionOrigin, SetupContext, review as review_hooks, tool as tool_hooks,
     turn as turn_hooks)
 from hermes_sdk.hooks import (
-    BackgroundReview, BlockTurn, SkipSkills, ToolBlock, ToolProposed, TurnEnded, TurnInput, TurnReply)
+    BackgroundReview, BlockTurn, SkipSkills, ToolBlock, ToolFinished, ToolProposed, TurnEnded, TurnInput, TurnReply)
 from hermes_sdk.platform import (
     ApprovalCard, Attachment, Authorized, ChatInfo, Dispatch, Inbound, Media, Outbound, Platform, PlatformDashboard,
     PlatformSettings, PlatformTraits, Receipt, ReportFailure, ReportStatus, is_silent, strip_silence_marker)
 
-from . import config, outbound, routes, sender_auth, tool_policy
+from . import config, launch_profile, outbound, routes, sender_auth, tool_policy
 from .cli import commands, store_path
-from .credentials import TokenSource
-from .gmail_api import (
-    Ambiguous, ApiError, AuthFailed, GmailClient, HistoryGone, NotFound, RateLimited, Unreachable)
+from .errors import Ambiguous, ApiError, AuthFailed, HistoryGone, NotFound, RateLimited, Unreachable
+from .gmail_api import GmailClient
 from .gmail_parse import Mail, header_list, one, parse, recipients
 from .gmail_push import Subscriber
+from .sign_in import Account, WrongProfile
 from .store import MAX_SENDS, Row, Store, StoreError
 
 logger = logging.getLogger(__name__)
@@ -108,6 +108,8 @@ class _Turn:
         self.answer = ""  # the model's final text
         self.files: list[str] = []  # links and paths Hermes cut out of the final reply
         self.copies: list[str] = []  # who else gets the reply
+        self.pictures: frozenset[tuple[int, str]] = frozenset()  # size and SHA-256 of those that came with it
+        self.screenshots: set[Path] = set()  # made by browser_exec in this turn
 
     def signal(self) -> None:
         with contextlib.suppress(RuntimeError):  # the loop is closed
@@ -147,7 +149,18 @@ class _Turn:
         with self._lock:
             self.closed = True
 
-    def owns(self, event: ToolProposed) -> bool:
+    def has_file(self, path: Path) -> bool:
+        """Whether this is a new screenshot or a picture of the mail. Hermes shows the model a copy in its own cache, under
+        another name, so what is in the file decides. A sandbox knows that cache under another path."""
+        if path in self.screenshots:
+            return True
+        if not path.exists() and self.home and "/cache/" in path.as_posix():
+            path = self.home / "cache" / path.as_posix().rpartition("/cache/")[2]
+        size = path.stat().st_size
+        return any(size == one for one, _ in self.pictures) and (
+            size, hashlib.sha256(path.read_bytes()).hexdigest()) in self.pictures
+
+    def owns(self, event: ToolProposed | ToolFinished) -> bool:
         """Whether a tool call belongs to this turn while it may still work. A turn that was stopped can go on for a
         moment, even when the next mail of the conversation is open already. A subagent has a session of its own."""
         if not self.began or self.closed or self.stopped or self.timed_out:
@@ -160,6 +173,9 @@ class _Turn:
 _shared = vars(sys.modules.setdefault("_hermes_gmail_platform", ModuleType("_hermes_gmail_platform")))
 _TRANSPORTS: dict[str, "GmailTransport"] = _shared.setdefault("transports", {})  # connected, by mailbox
 _HOOKED: dict[Path, object] = _shared.setdefault("hooked", {})  # homes of the profiles whose hooks are in place
+# A network call can't be called back, so it may outlive the connection that made it. The next one has to know.
+_SENDING: set[str] = _shared.setdefault("sending", set())  # ids of replies whose send has not come back yet
+_PULLS: dict[str, threading.Lock] = _shared.setdefault("pulls", {})  # by subscription, held by the one who pulls
 
 # Hermes puts a file, a folder, a page or a diff in the place of a mark such as @file:notes.txt before a turn begins, where
 # no hook can refuse it. Here others write the text, so no mark may keep its @.
@@ -185,8 +201,8 @@ class GmailTransport:
     SETTLE_SECONDS = 0.5  # Hermes frees a conversation just after it reports the end
     TURNED_AWAY_SECONDS = (5, 10, 20, 40)  # the pauses between the tries of a mail that Hermes does not begin
     INTERRUPTED_SECONDS = 30  # from a turn cut off by a stopping gateway to its disconnect()
-    # Gmail may show a sent mail late, and an earlier connection of this process may still be busy with one:
-    # GmailClient lets a reply leave up to 25 seconds after its start, and then waits 30 seconds for the answer.
+    # Gmail may show a sent mail late. This runs from the end of a send without a clear answer, or from the start of this
+    # connection when an earlier one left it.
     RESEND_SECONDS = 90
     CLOSE_SECONDS = 3.5  # the gateway gives disconnect() 5 seconds
     WATCH_RENEW_SECONDS = 86_400
@@ -222,17 +238,21 @@ class GmailTransport:
             return await self._refuse("Gmail does not work in gateway proxy mode", retryable=False)
         if problem := await self._gate_problem(authorized):
             return await self._refuse(problem, retryable=False)
-        if problem := await asyncio.to_thread(routes.problem, self.settings, self.services):
-            return await self._refuse(f"Bad Gmail setting: {problem}", retryable=False)
-        self._client = GmailClient(TokenSource(self.settings.token_file, self.settings.client_secret_file))
+        try:
+            if problem := await asyncio.to_thread(launch_profile.problem, self.services):
+                return await self._refuse(problem, retryable=False)
+            self._routes = await asyncio.to_thread(routes.check, self.settings, self.services)
+        except config.ConfigError as exc:
+            return await self._refuse(f"Bad Gmail setting: {exc}", retryable=False)
+        self._client = GmailClient(self._account("gmail"))
         try:
             profile = await self._call(self._client.profile)
         except ApiError as exc:
-            return await self._refuse(f"Cannot read the mailbox: {exc}", retryable=True)
+            return await self._refuse(f"Cannot read the mailbox: {exc}", retryable=not isinstance(exc, WrongProfile))
         if str(profile.get("emailAddress", "")).lower() != self.settings.address:
             return await self._refuse(
-                "The Gmail sign-in in token_file belongs to another mailbox than platforms.gmail.extra.address",
-                retryable=False)
+                "The Gmail sign-in belongs to another mailbox than platforms.gmail.extra.address. Sign in as that mailbox"
+                f" and restart the gateway: {self._account('gmail').command}", retryable=False)
         self._client.bind(self.settings.address)
         try:
             await asyncio.to_thread(self._open_store, str(profile["historyId"]))
@@ -243,13 +263,17 @@ class GmailTransport:
         if self.settings.subscription:
             loop = asyncio.get_running_loop()
             self._subscriber = Subscriber(
-                self.settings, lambda: self._pushed(loop), lambda state: self._store.set_meta("stream", state))
+                self._account("pubsub"), self.settings, lambda: self._pushed(loop),
+                lambda state: self._store.set_meta("stream", state), _PULLS)
             self._subscriber.start()
         _TRANSPORTS[self.settings.address] = self
         self._intake_task = asyncio.create_task(self._intake())
         logger.info("[gmail] Connected, %s", "with push notifications" if self._subscriber else
                     f"looking for mail every {self.settings.poll_interval} s")
         return True
+
+    def _account(self, client: str) -> Account:
+        return Account(lambda: self.services, client)
 
     async def _gate_problem(self, authorized: Authorized) -> str:
         """Why Hermes's own gate, which comes after this plugin's, would refuse somebody on the lists."""
@@ -543,7 +567,7 @@ class GmailTransport:
     async def _ask(self, row: Row, thread: str, mail: Mail, copies: list[str]) -> Optional[str]:
         """The model's answer; "" when there is none to send; None while the gateway stops."""
         folder = self._downloads / tool_policy.request_id(row.gmail_id)
-        images, notes = await self._download(row, mail, folder)
+        images, notes, pictures = await self._download(row, mail, folder)
         turned_away = iter(self.TURNED_AWAY_SECONDS)
         try:
             while not self._closing.is_set():
@@ -555,8 +579,11 @@ class GmailTransport:
                 if not self.settings.writes_memory(row.sender):
                     await asyncio.to_thread(self._store.keep_private, thread)
                 turn = _Turn(row, routes.chat_id(self.settings, row.sender), thread, await self._home(row), self._store)
-                turn.copies = copies
-                if turn.home in _HOOKED:
+                turn.copies, turn.pictures = copies, pictures
+                if turn.home is not None and turn.home not in _HOOKED:  # for a moment while Hermes loads its plugins again
+                    logger.warning("[gmail] Mail %s cannot run: the plugin is not loaded in the profile for it, or runs in"
+                                   " a process of its own there (plugins.isolation: host)", row.gmail_id)
+                elif turn.home is not None:
                     await self._run(turn, _message_text(turn.request_id, mail, notes), images)
                 if turn.misrouted:
                     logger.error("[gmail] Mail %s arrived in the wrong profile and was not worked on", row.gmail_id)
@@ -578,7 +605,7 @@ class GmailTransport:
     async def _home(self, row: Row) -> Optional[Path]:
         """The home of the profile that has to run this mail; None when there is no safe one just now."""
         try:
-            return await asyncio.to_thread(routes.home, self.settings, self.services, row.sender)
+            return await asyncio.to_thread(routes.home, self.settings, self.services, row.sender, self._routes)
         except config.ConfigError as exc:
             logger.error("[gmail] Mail %s cannot run: %s", row.gmail_id, exc)
             return None
@@ -588,10 +615,11 @@ class GmailTransport:
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._closing.wait(), seconds)
 
-    async def _download(self, row: Row, mail: Mail, folder: Path) -> tuple[list[Attachment], list[str]]:
+    async def _download(self, row: Row, mail: Mail, folder: Path
+                        ) -> tuple[list[Attachment], list[str], frozenset[tuple[int, str]]]:
         """Save the pictures for the model. Everything else is only named. For a model that sees nothing Hermes has a
         picture described before the turn, where no hook can refuse it, so the tool for that has to be allowed."""
-        images, notes = [], []
+        images, notes, pictures = [], [], set()
         left = self.settings.max_attachments if "vision_analyze" in self.settings.tools_for(row.sender).allow else 0
         for number, part in enumerate(mail.parts):
             problem = "not opened"
@@ -606,11 +634,12 @@ class GmailTransport:
                         path = folder / f"{number}-{part.filename}"
                         await asyncio.to_thread(self._save, path, data)
                         images.append(Attachment(str(path), part.mime_type))
+                        pictures.add((len(data), hashlib.sha256(data).hexdigest()))
                         problem = "picture, included"
                 except ApiError:
                     pass
             notes.append(f"{part.filename} ({part.mime_type}, {problem})")
-        return images, notes
+        return images, notes, frozenset(pictures)
 
     @staticmethod
     def _save(path: Path, data: bytes) -> None:
@@ -763,15 +792,21 @@ class GmailTransport:
 
     async def _deliver(self, gmail_id: str) -> None:
         """Send the stored reply. After a send without a clear answer, look for it before sending the same bytes."""
-        failures = 0
+        failures, attempt, deadline = 0, None, 0.0
         while (row := await asyncio.to_thread(self._store.get, gmail_id)).state in ("ready", "sending"):
             if row.state == "sending":
+                while row.reply_id in _SENDING:  # an earlier connection of this process is not done with it
+                    await asyncio.sleep(0.5)
+                started = time.monotonic()
+                if attempt != row.sends:  # another connection may have retried while we waited
+                    attempt, deadline = row.sends, started + self.RESEND_SECONDS
                 if found := await self._gmail(
-                        self._client.find_reply, row.thread_id, row.reply_id, row.received_at - 60):
+                        self._client.find_reply, row.thread_id, row.reply_id, gmail_id, row.received_at):
                     await self._sent(row, found["id"])
                     return
-                if (wait := row.updated_at + self.RESEND_SECONDS - time.time()) > 0:
-                    await asyncio.sleep(wait)
+                # A slow search can finish after the deadline with a list from before it.
+                if started < deadline:
+                    await asyncio.sleep(max(0, deadline - time.monotonic()))
                     continue
                 if row.sends >= MAX_SENDS:
                     await self._give_up(row, "unconfirmed")
@@ -782,10 +817,11 @@ class GmailTransport:
                 else:
                     await self._ignore(row, "not_listed")
                 return
-            if not await asyncio.to_thread(self._store.sending, gmail_id):
+            if not await asyncio.to_thread(self._store.sending, gmail_id, row.sends):
                 return
+            attempt = None
             try:
-                sent = await self._call(self._client.send, row.raw, row.thread_id)
+                sent = await self._call(self._send, row)
             except Ambiguous as exc:
                 logger.warning("[gmail] The reply to mail %s may have been sent: %s", gmail_id, exc)
             except OUTAGE as exc:
@@ -798,6 +834,14 @@ class GmailTransport:
             else:
                 await self._sent(row, sent["id"])
                 return
+
+    def _send(self, row: Row) -> dict[str, Any]:
+        """In a thread that goes on when nobody waits for it any more."""
+        _SENDING.add(row.reply_id)
+        try:
+            return self._client.send(row.raw, row.thread_id)
+        finally:
+            _SENDING.discard(row.reply_id)
 
     async def _give_up(self, row: Row, reason: str) -> None:
         logger.error("[gmail] The reply to mail %s is not confirmed and not sent again: %s", row.gmail_id, reason)
@@ -919,7 +963,15 @@ def _tool_problem(ctx: HookContext, origin: SessionOrigin, event: ToolProposed) 
     if turn is None or not turn.owns(event):
         return "This email is no longer open."
     return tool_policy.refusal(event.tool_name, event.args, settings.tools_for(sender), turn.request_id,
-                               ctx.services.profile_home, writes)
+                               ctx.services.profile_home, writes, turn.has_file)
+
+
+@plugin.on(tool_hooks.finished)
+def _note_screenshot(ctx: HookContext, event: ToolFinished) -> None:
+    """A model that sees nothing itself has the browser's screenshots described by vision_analyze."""
+    if (event.tool_name == "browser_exec" and (turn := _hook_turn(ctx)) is not None and turn.owns(event)
+            and (path := tool_policy.screenshot(event.result))):
+        turn.screenshots.add(path)
 
 
 @plugin.on(review_hooks.before_start)

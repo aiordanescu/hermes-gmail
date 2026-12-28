@@ -1,168 +1,50 @@
 """The Gmail calls this plugin needs, over HTTP. No Google client library, and no call that changes or deletes mail.
 
-What matters is what a failure means for a send. Until the connection stands, nothing was asked of Gmail (Unreachable).
-After that Gmail may have acted on the request whatever we hear or don't hear back (Ambiguous), unless it refuses in a
-clear answer. Errors carry a status and a short code of Google's, never an address, a token or text of a mail.
+Hermes sends every request, see sign_in.py. What a failure means for a send is in errors.py.
 """
 
 import base64
 import binascii
-import http.client
 import json
+import logging
 import random
-import re
-import ssl
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Protocol
-from urllib.parse import quote, unquote, urlencode, urlsplit
-from urllib.request import getproxies, proxy_bypass
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, urlencode
+
+from .errors import Ambiguous, ApiError, AuthFailed, HistoryGone, NotFound, RateLimited, Unreachable, refusal
+
+if TYPE_CHECKING:
+    from .sign_in import Account
+
+logger = logging.getLogger(__name__)
 
 BASE_URL = "https://gmail.googleapis.com/gmail/v1/users/me"
 REPLY_ID_HEADER = "X-Hermes-Reply-Id"
-MAX_RETRY_AFTER = 300.0
-MAX_ANSWER_BYTES = 80 * 1024 * 1024  # Gmail takes in mail of up to 50 MB, and base64 makes it a third larger
 # Without the snippet, which is text of the mail.
 _METADATA_FIELDS = "id,threadId,labelIds,internalDate,payload/headers"
-_LIMIT_CODES = frozenset({"dailyLimitExceeded", "quotaExceeded", "rateLimitExceeded", "userRateLimitExceeded",
-                          "RESOURCE_EXHAUSTED"})
-
-
-class ApiError(Exception):
-    """Gmail refused the request, so it did nothing. ``status`` is 0 when there was no HTTP answer."""
-
-    def __init__(self, status: int, reason: str = "", *, retry_after: float | None = None):
-        super().__init__(f"{type(self).__name__} (HTTP {status or 'none'}{', ' if reason else ''}{reason})")
-        self.status, self.reason, self.retry_after = status, reason, retry_after
-
-
-class NotFound(ApiError):
-    pass
-
-
-class HistoryGone(ApiError):
-    """The cursor is too old. The mail since then has to be listed."""
-
-
-class AuthFailed(ApiError):
-    """Somebody has to sign in again or repair a credentials file."""
-
-
-class RateLimited(ApiError):
-    """Refused for now. ``retry_after`` is what Gmail asked for, at most ``MAX_RETRY_AFTER`` seconds."""
-
-
-class Ambiguous(ApiError):
-    """The request may have been carried out."""
-
-
-class Unreachable(ApiError):
-    """The request certainly never left."""
-
-
-class Tokens(Protocol):
-    def get(self, refused: str = "") -> tuple[str, str]: ...
-
-
-def http_request(method: str, url: str, headers: Mapping[str, str], body: bytes | None = None, *, timeout: float,
-                 limit: int = MAX_ANSWER_BYTES, wanted: Callable[[], bool] = lambda: True,
-                 ) -> tuple[int, Mapping[str, str], bytes]:
-    """One attempt on a connection of its own, without redirects. ``timeout`` bounds the connect, and again the rest.
-    ``wanted`` is asked last, when the connection stands and nothing has left yet."""
-    parts = urlsplit(url)
-    target = f"{parts.path}?{parts.query}" if parts.query else parts.path
-    connection = None
-    try:
-        try:
-            connection = _connection(parts.scheme, parts.hostname or "", parts.port, timeout)
-            connection.connect()  # name lookup, TCP, proxy and TLS
-        except (OSError, http.client.HTTPException) as exc:
-            raise Unreachable(0, type(exc).__name__) from None
-        if not wanted():
-            raise Unreachable(0, "too_late")
-        end = time.monotonic() + timeout
-        try:
-            connection.request(method, target, body, dict(headers))
-            answer = connection.getresponse()
-            chunks, size = [], 0
-            while chunk := answer.read1(1 << 16):
-                chunks.append(chunk)
-                size += len(chunk)
-                if size > limit:
-                    raise ApiError(answer.status, "too_large")
-                if time.monotonic() > end:
-                    raise TimeoutError
-        except (OSError, http.client.HTTPException) as exc:
-            raise Ambiguous(0, type(exc).__name__) from None
-        return answer.status, answer.headers, b"".join(chunks)
-    finally:
-        if connection is not None:
-            connection.close()
-
-
-def _connection(scheme: str, host: str, port: int | None, timeout: float) -> http.client.HTTPConnection:
-    if scheme != "https":
-        return http.client.HTTPConnection(host, port, timeout=timeout)
-    context = ssl.create_default_context()
-    proxy = "" if proxy_bypass(host) else getproxies().get("https", "")
-    if not proxy:
-        return http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
-    via = urlsplit(proxy if "://" in proxy else f"http://{proxy}")
-    connection = http.client.HTTPSConnection(via.hostname or "", via.port or 80, timeout=timeout, context=context)
-    login = {}
-    if via.username:
-        pair = f"{unquote(via.username)}:{unquote(via.password or '')}".encode()
-        login["Proxy-Authorization"] = f"Basic {base64.b64encode(pair).decode()}"
-    connection.set_tunnel(host, port or 443, login)
-    return connection
-
-
-def error_code(body: bytes) -> str:
-    """Google's short code for an error. Its message is left out: it can name addresses and projects."""
-    try:
-        code = json.loads(body)["error"]
-        if not isinstance(code, str):  # the token endpoint has only the code
-            code = code["errors"][0]["reason"] if code.get("errors") else code["status"]
-    except (ValueError, LookupError, TypeError, AttributeError):
-        return ""
-    return code if isinstance(code, str) and re.fullmatch(r"[A-Za-z_]{1,40}", code) else ""
-
-
-def _error(status: int, headers: Mapping[str, str], body: bytes) -> ApiError:
-    code = error_code(body)
-    if status == 404:
-        return NotFound(status, code)
-    if status == 429 or (status == 403 and code in _LIMIT_CODES):
-        wait = headers.get("Retry-After", "")
-        return RateLimited(status, code, retry_after=min(float(wait), MAX_RETRY_AFTER) if wait.isdecimal() else None)
-    if status in (401, 403) or code == "failedPrecondition":  # the sign-in, the API or the account, never one mail
-        return AuthFailed(status, code)
-    if status >= 500 or status == 408:
-        return Ambiguous(status, code)
-    return ApiError(status, code)
 
 
 class GmailClient:
     """Synchronous and safe from several threads."""
 
-    CALL_SECONDS = 30.0  # one HTTP attempt
-    READ_SECONDS = 90.0  # one read with all its attempts
+    CALL_SECONDS = 30.0  # what Hermes waits for a connection, and again for each piece of an answer
+    READ_SECONDS = 90.0  # after this a read is not tried again
     BACKOFF_SECONDS = (0.5, 1.5, 4.0)
-    SEND_BEGINS_SECONDS = 25.0  # the reply leaves by then or not at all; RESEND_SECONDS of the adapter builds on it
 
-    def __init__(self, tokens: Tokens, base_url: str = BASE_URL):
-        self._tokens, self._base = tokens, base_url.rstrip("/")
+    def __init__(self, account: "Account"):
+        self._account = account
         self._closed = threading.Event()
-        self._address, self._grant = "", ""
+        self._address, self._checked = "", None
 
     def bind(self, address: str) -> None:
-        """Work for this mailbox only. The token file belongs to others too, and somebody may put another sign-in into
-        it, so every new one is checked before its first use."""
-        self._address, self._grant = address, ""
+        """Work for this mailbox only. Somebody may sign in again while we run, and with another mailbox."""
+        self._address, self._checked = address, None
 
     def close(self) -> None:
-        """End every wait between two attempts, so a shutdown does not sit through it. No reply leaves after this."""
+        """End every wait between two attempts, so a shutdown does not sit through it. No send begins after this."""
         self._closed.set()
 
     # -- Reading ------------------------------------------------------------
@@ -211,9 +93,10 @@ class GmailClient:
         return self._read(f"/messages/{quote(gmail_id, safe='')}", {"format": "full"})
 
     def attachment(self, gmail_id: str, attachment_id: str, limit: int) -> bytes:
-        """The attachment, or ApiError ``too_large`` without downloading more than ``limit`` bytes of it."""
+        """The attachment, or ApiError ``too_large``. Hermes hands over whole answers only, so callers look at the size
+        that Gmail names first."""
         path = f"/messages/{quote(gmail_id, safe='')}/attachments/{quote(attachment_id, safe='')}"
-        answer = self._read(path, {"fields": "data"}, limit=limit * 4 // 3 + 1024)
+        answer = self._read(path, {"fields": "data"})
         try:
             data = base64.urlsafe_b64decode(answer.get("data", "") + "==")
         except binascii.Error:
@@ -222,32 +105,43 @@ class GmailClient:
             raise ApiError(200, "too_large")
         return data
 
-    def find_reply(self, thread_id: str, reply_id: str, since: float) -> dict[str, Any] | None:
-        """Our sent mail with this reply id. Looks through the whole thread, then through all mail sent since ``since``:
-        Gmail begins a new thread when one is full or gone."""
-        query = {"format": "metadata", "metadataHeaders": REPLY_ID_HEADER}
+    def find_reply(self, thread_id: str, reply_id: str, original_id: str, received_at: int) -> dict[str, Any] | None:
+        """Our sent mail with this reply id. Looks through the whole thread, then through mail sent since the original:
+        Gmail begins a new thread when one is full or gone. Then through the thread once more, because the mail may have
+        shown up meanwhile, and after this it is sent again."""
+        return (self._in_thread(thread_id, reply_id) or self._in_sent(reply_id, original_id, received_at)
+                or self._in_thread(thread_id, reply_id))
+
+    def _in_thread(self, thread_id: str, reply_id: str) -> dict[str, Any] | None:
         try:
-            thread = self._read(f"/threads/{quote(thread_id, safe='')}",
-                                query | {"fields": f"messages({_METADATA_FIELDS})"})
+            thread = self._read(f"/threads/{quote(thread_id, safe='')}", {
+                "format": "metadata", "metadataHeaders": REPLY_ID_HEADER, "fields": f"messages({_METADATA_FIELDS})"})
         except NotFound:
-            thread = {}
-        for message in thread.get("messages", []):
-            if _is_reply(message, reply_id):
-                return message
+            return None
+        return next((message for message in thread.get("messages", []) if _is_reply(message, reply_id)), None)
+
+    def _in_sent(self, reply_id: str, original_id: str, received_at: int) -> dict[str, Any] | None:
+        # The store's received_at is local time. Use Gmail's clock even for old rows. Allow a few minutes
+        # of overlap between messages. If the original is gone, allow a day for clock skew.
+        try:
+            original = self._read(f"/messages/{quote(original_id, safe='')}",
+                                  {"format": "metadata", "fields": "internalDate"})
+        except NotFound:
+            original = {}
+        date = original.get("internalDate")
+        since = int(date) - 300_000 if date else (received_at - 86400) * 1000
+        query = {"format": "metadata", "metadataHeaders": REPLY_ID_HEADER, "fields": _METADATA_FIELDS}
         listing = {"labelIds": "SENT", "maxResults": "50"}
         while True:
             answer = self._read("/messages", listing)
             for sent in answer.get("messages", []):  # newest first
-                if sent["threadId"] == thread_id:
-                    continue
                 try:
-                    message = self._read(f"/messages/{quote(sent['id'], safe='')}",
-                                         query | {"fields": _METADATA_FIELDS})
+                    message = self._read(f"/messages/{quote(sent['id'], safe='')}", query)
                 except NotFound:  # deleted in between
                     continue
                 if _is_reply(message, reply_id):
                     return message
-                if int(message.get("internalDate") or 0) / 1000 < since:
+                if message.get("internalDate") and int(message["internalDate"]) < since:
                     return None
             if not (page := answer.get("nextPageToken")):
                 return None
@@ -265,19 +159,31 @@ class GmailClient:
     def send(self, raw: bytes, thread_id: str) -> dict[str, Any]:
         """Send once. Ambiguous: it may have been sent, look for it before trying again. Any other error: it was not."""
         body = {"raw": base64.urlsafe_b64encode(raw).decode(), "threadId": thread_id}
-        latest = time.monotonic() + self.SEND_BEGINS_SECONDS
-        return self._call("/messages/send", {}, body, self.CALL_SECONDS, MAX_ANSWER_BYTES,
-                          wanted=lambda: not self._closed.is_set() and time.monotonic() < latest)
+        # First a call that does no harm. When the network, the sign-in or the token is the trouble, it shows here, where
+        # the answer is a certain "not sent", and hardly ever in the send itself.
+        self._check_mailbox(anew=True)
+        if self._closed.is_set():
+            raise Unreachable(0, "too_late")
+        answer = self._call("/messages/send", {}, body, self.CALL_SECONDS)
+        try:
+            self._check_mailbox()
+        except ApiError as exc:
+            # When Google refuses the token, Hermes sends once more with the sign-in it has by then.
+            if exc.reason == "other_mailbox":
+                logger.error("[gmail] Somebody signed in to another mailbox while a reply went out. It may have been sent"
+                             " from there")
+        return answer
 
     # -- HTTP ---------------------------------------------------------------
 
-    def _read(self, path: str, query: Mapping[str, str] = {}, *, body: Mapping[str, Any] | None = None,
-              limit: int = MAX_ANSWER_BYTES) -> dict[str, Any]:
+    def _read(self, path: str, query: Mapping[str, str] = {}, *, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """A call that may be repeated."""
         end = time.monotonic() + self.READ_SECONDS
         for pause in (*self.BACKOFF_SECONDS, None):
             try:
-                return self._call(path, query, body, min(self.CALL_SECONDS, end - time.monotonic()), limit)
+                self._check_mailbox()
+                return self._call(path, query, body, min(self.CALL_SECONDS, max(1.0, end - time.monotonic())),
+                                  check=self._check_mailbox)
             except (Ambiguous, RateLimited, Unreachable) as exc:
                 if pause is None:
                     raise
@@ -287,44 +193,54 @@ class GmailClient:
                     raise
         raise AssertionError("unreachable")
 
-    def _token(self, refused: str = "") -> str:
-        token, grant = self._tokens.get(refused)
-        if self._address and grant != self._grant:  # another sign-in, but of whom?
+    def _check_mailbox(self, *, anew: bool = False) -> None:
+        """AuthFailed when the sign-in is of another mailbox than the one we work for.
+
+        Hermes does not say whose a sign-in is, but it says when the access token runs out. That moment changes with
+        every new sign-in, and with every refresh, so Gmail is asked again whenever it did: about once an hour. Any
+        trouble is Unreachable, because the call this check is for was not made or was refused."""
+        for _ in range(5):
+            token = self._account.status().expires_at
+            if not anew and (not self._address or token == self._checked is not None):
+                return
             try:
-                status, headers, answer = http_request(
-                    "GET", f"{self._base}/profile", {"Authorization": f"Bearer {token}"}, timeout=self.CALL_SECONDS)
-                if status == 401 and not refused:
-                    return self._token(refused=token)
-                if status != 200:
-                    raise _error(status, headers, answer)
-                address = str(json.loads(answer).get("emailAddress", "")).lower()
-            except (Ambiguous, ValueError):  # the call this token is for was not made yet
-                raise Unreachable(0, "profile") from None
-            if address != self._address:
+                answer = self._send("GET", "/profile", {}, None, self.CALL_SECONDS)
+            except (AuthFailed, RateLimited):
+                raise
+            except ApiError as exc:
+                raise Unreachable(exc.status, exc.reason) from None
+            if self._address and str(answer.get("emailAddress", "")).lower() != self._address:
                 raise AuthFailed(0, "other_mailbox")
-            self._grant = grant
-        return token
+            if self._account.status().expires_at == token:  # so the answer is about this very sign-in
+                self._checked = token
+                return
+        raise Unreachable(0, "sign_in_changes")
 
     def _call(self, path: str, query: Mapping[str, str], body: Mapping[str, Any] | None, timeout: float,
-              limit: int, wanted: Callable[[], bool] = lambda: True) -> dict[str, Any]:
-        """One HTTP attempt, and a second one only when Gmail refused the access token."""
-        url = f"{self._base}{path}{'?' if query else ''}{urlencode(query)}"
-        data = None if body is None else json.dumps(body).encode()
-        headers = {"Accept": "application/json"} | ({"Content-Type": "application/json"} if data else {})
-        token = self._token()
-        for last in (False, True):
-            status, answer_headers, answer = http_request(
-                "POST" if data else "GET", url, headers | {"Authorization": f"Bearer {token}"}, data,
-                timeout=timeout, limit=limit, wanted=wanted)
-            if status == 200:
-                try:
-                    return json.loads(answer)
-                except ValueError:
-                    raise Ambiguous(status, "bad_answer") from None
-            if status != 401 or last:
-                raise _error(status, answer_headers, answer)
-            token = self._token(refused=token)
-        raise AssertionError("unreachable")
+              check: Callable[[], None] | None = None) -> dict[str, Any]:
+        """One request. The sign-in can change between the check before it and the request. Another mailbox does not know
+        our ids, so there a send is refused, but its refusals and its lists must not be taken for ours: look again."""
+        try:
+            answer = self._send("POST" if body is not None else "GET", path, query, body, timeout)
+        except Ambiguous:
+            raise
+        except ApiError:
+            self._check_mailbox()
+            raise
+        if check:
+            check()
+        return answer
+
+    def _send(self, method: str, path: str, query: Mapping[str, str], body: Mapping[str, Any] | None,
+              timeout: float) -> dict[str, Any]:
+        url = f"{BASE_URL}{path}{'?' if query else ''}{urlencode(query)}"
+        answer = self._account.request(method, url, body, timeout=timeout)
+        if answer.status != 200:
+            raise refusal(answer.status, answer.headers, answer.body)
+        try:
+            return json.loads(answer.body)
+        except ValueError:
+            raise Ambiguous(answer.status, "bad_answer") from None
 
 
 def _is_reply(message: Mapping[str, Any], reply_id: str) -> bool:

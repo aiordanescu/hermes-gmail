@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import dataclasses
-import functools
 import json
 import logging
 import time
@@ -11,7 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
+import sign_ins
 from fake_gmail import FakeGmail
+from fake_pubsub import FakePubSub
 from gmail.config import FALLBACK_TEXT
 from harness import needs_hermes, wait_for
 
@@ -68,14 +69,18 @@ def gmail():
 
 
 @pytest.fixture
-def make(gmail, tmp_path, monkeypatch):
+def hermes(gmail, tmp_path, monkeypatch):
+    """Signed in to the mailbox, with Hermes's own code."""
+    return sign_ins.make("hermes", gmail, tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def make(gmail, hermes, tmp_path, monkeypatch):
     """Factory: ``make(**extra)`` gives a transport for the mailbox. All of one test share the store."""
     from hermes_sdk.platform import PlatformSettings
     from gmail import adapter
     monkeypatch.setattr(adapter.GmailClient, "BACKOFF_SECONDS", (0.01,))
-    monkeypatch.setattr(adapter, "GmailClient", functools.partial(adapter.GmailClient, base_url=gmail.url))
     monkeypatch.setattr(adapter, "BACKOFF_SECONDS", (0.05,))
-    gmail.write_token(tmp_path / "google_token.json")
     adapter._HOOKED[tmp_path.resolve()] = object()
     deliver = gmail.deliver
 
@@ -86,11 +91,12 @@ def make(gmail, tmp_path, monkeypatch):
         return mail
     gmail.deliver = deliver_and_ring
 
-    def build(secrets=None, **extra):
+    def build(secrets=None, profile="default", **extra):
         extra = {"address": gmail.address, "allow_from": [ALICE, BOB], **extra}
         services = SimpleNamespace(
-            data_dir=tmp_path / "data", profile_home=tmp_path, secrets=secrets or {},
-            profiles=SimpleNamespace(names=("default",), active="default"),
+            data_dir=tmp_path / "data", secrets=secrets or {}, **vars(hermes.services),
+            profile_home=tmp_path if profile == "default" else tmp_path / "profiles" / profile,
+            profiles=SimpleNamespace(names=("default",), active=profile),
             settings=SimpleNamespace(platform=lambda name: SimpleNamespace(extra=extra)))
         build.extra = extra
         one = adapter.GmailTransport(services, PlatformSettings(enabled=True, extra=extra))
@@ -167,7 +173,7 @@ def answers(gmail):
 
 @pytest.mark.parametrize("options, retryable, message", [
     ({"typo": 1}, False, "unknown setting: typo"), ({"address": "other@example.com"}, False, "another mailbox"),
-    ({"token_file": "/nowhere/token.json"}, True, "Cannot read the mailbox"),
+    ({"token_file": "/nowhere/token.json"}, False, "hermes auth add gmail-platform:gmail"),
     ({"secrets": {"GATEWAY_PROXY_URL": "http://127.0.0.1:9"}}, False, "proxy mode")])
 def test_a_refused_connection_leaves_the_store_as_it_is(make, store, tmp_path, options, retryable, message):
     before = (tmp_path / "data" / "gmail.db").read_bytes()
@@ -176,6 +182,60 @@ def test_a_refused_connection_leaves_the_store_as_it_is(make, store, tmp_path, o
     [(reason, again)] = host.failures
     assert message in reason and again is retryable and "example.com" not in reason
     assert (tmp_path / "data" / "gmail.db").read_bytes() == before
+
+
+@pytest.mark.parametrize("how", ["missing", "revoked"])
+def test_no_sign_in_at_the_start(gmail, make, hermes, how):
+    """Hermes tries again by itself, so the connection comes once somebody has signed in."""
+    hermes.sign_out() if how == "missing" else gmail.refresh_tokens.clear()
+    host = Host()
+    assert asyncio.run(host.connect(make())) is False
+    [(reason, again)] = host.failures
+    assert "Run: hermes auth add gmail-platform:gmail" in reason and again
+    assert set(gmail.paths()) == ({"/token"} if how == "revoked" else set())
+
+
+@pytest.mark.parametrize("how", ["missing", "revoked"])
+def test_a_sign_in_that_ends_while_we_run_and_comes_back(gmail, make, store, hermes, how):
+    async def run():
+        adapter = make()
+        host = Host(brain(adapter))
+
+        async def end(message):  # after the mail was read and before the reply goes out
+            hermes.sign_out() if how == "missing" else (gmail.refresh_tokens.clear(), gmail.expire_access())
+        host.brain = brain(adapter, end)
+        async with host.connected(adapter):
+            mail = gmail.deliver()
+            await until(lambda: "retrying" in host.states)
+            await asyncio.sleep(0.3)
+            assert store.get(mail).state in ("ready", "sending") and gmail.sent() == []
+            host.brain = brain(adapter)
+            gmail.refresh_tokens.add("refresh-1")
+            hermes.sign_in()
+            await reaches(store, mail)
+            await reaches(store, gmail.deliver())
+        assert len(gmail.sent()) == 2 and store.get(mail).sends == 1 and host.states[-1] == "connected"
+    asyncio.run(run())
+
+
+def test_another_mailbox_signed_in_while_we_run(gmail, make, store, hermes):
+    """Its mail is neither read nor answered, and nothing here is forgotten."""
+    async def run():
+        adapter = make()
+        host = Host(brain(adapter))
+        async with host.connected(adapter):
+            await reaches(store, gmail.deliver())
+            gmail.refresh_tokens.add("refresh-2")
+            hermes.sign_in(refresh_token="refresh-2")
+            gmail.address, cursor = "other@example.com", store.cursor()
+            theirs = gmail.deliver()
+            await until(lambda: "retrying" in host.states)
+            await asyncio.sleep(0.3)
+            assert store.get(theirs) is None and store.cursor() == cursor and len(gmail.sent()) == 1
+            gmail.address = "agent@example.com"
+            hermes.sign_in()
+            await reaches(store, theirs)
+    asyncio.run(run())
 
 
 def test_a_store_of_another_mailbox_is_not_touched(gmail, make, store):
@@ -524,7 +584,9 @@ def test_only_the_final_answer_of_the_open_turn_is_taken(gmail, make, store):
 @pytest.mark.parametrize("failure, state, reason, sent", [
     (dict(drop="before", times=None), "uncertain", "unconfirmed", 0),
     (dict(drop="after"), "sent", "", 1), (dict(status=503, processed=True), "sent", "", 1),
-    (dict(drop="before"), "sent", "", 1), (dict(status=400), "uncertain", "refused_400", 0)])
+    (dict(drop="before"), "sent", "", 1), (dict(status=400), "uncertain", "refused_400", 0),
+    (dict(status=401), "sent", "", 1), (dict(status=429, times=3), "sent", "", 1), (dict(status=500), "sent", "", 1),
+    (dict(status=403, reason="domainPolicy"), "sent", "", 1), (dict(status=404), "uncertain", "refused_404", 0)])
 def test_a_send_that_goes_wrong(gmail, make, store, failure, state, reason, sent):
     async def run():
         adapter = make()
@@ -536,6 +598,165 @@ def test_a_send_that_goes_wrong(gmail, make, store, failure, state, reason, sent
             await asyncio.sleep(0.3)
         row = store.get(mail)
         assert (row.reason, len(gmail.sent())) == (reason, sent) and row.sends <= 3 and len(host.messages) == 1
+    asyncio.run(run())
+
+
+def test_a_search_started_before_the_deadline_cannot_authorize_a_resend(gmail, make, store, monkeypatch):
+    from gmail import adapter as module
+
+    async def run():
+        adapter = make()
+        clock = [10.0]
+        monkeypatch.setattr(module, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+        gmail.fail("/messages/send", drop="after")
+        gmail.hidden = {"/threads", "/messages"}
+        async with Host(brain(adapter)).connected(adapter):
+            find = adapter._client.find_reply
+
+            def slow(*args):
+                result = find(*args)
+                gmail.hidden.clear()
+                clock[0] += 91
+                return result
+            adapter._client.find_reply = slow
+            await reaches(store, gmail.deliver())
+        assert gmail.paths("POST").count("/messages/send") == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_a_stored_reply_when_gmails_clock_is_behind(gmail, make, store, deleted):
+    """An existing sending row has a local received_at. Gmail put the reply in a new thread."""
+    now = time.time() - 7200
+    mail = gmail.deliver(received_at=now)
+    store.advance("1001", [(mail, mail)])
+    store.admit(mail, ALICE, "")
+    store.ready(mail, b"X-Hermes-Reply-Id: saved\r\n\r\nAnswer", "saved")
+    store.sending(mail)
+    sent = gmail.deliver(labels=["SENT"], received_at=now + 1, headers={"X-Hermes-Reply-Id": "saved"})
+    gmail.deliver(labels=["SENT"], received_at=now + 2)
+    if deleted:
+        del gmail.mails[mail]
+
+    async def run():
+        async with Host().connected(make()):
+            await reaches(store, mail, "mismatch", "uncertain")
+        assert store.get(mail).sent_id == sent and "/messages/send" not in gmail.paths()
+    asyncio.run(run())
+
+
+def test_another_send_since_the_search_prevents_a_resend(gmail, make, store):
+    async def run():
+        adapter = make()
+        mail = gmail.deliver()
+        store.advance("1001", [(mail, mail)])
+        store.admit(mail, ALICE, "")
+        store.ready(mail, b"X-Hermes-Reply-Id: saved\r\n\r\nAnswer", "saved")
+        store.sending(mail)
+        adapter.RESEND_SECONDS = 0
+
+        async def listed(sender):
+            assert store.sending(mail, 1)  # another connection claimed the retry after our search
+            return True
+        adapter._listed = listed
+        adapter._intake = adapter._closing.wait
+        async with Host().connected(adapter):
+            await adapter._deliver(mail)
+        assert "/messages/send" not in gmail.paths()
+    asyncio.run(run())
+
+
+def test_a_new_send_while_waiting_gets_its_own_deadline(gmail, make, store, monkeypatch):
+    from gmail import adapter as module
+
+    async def run():
+        adapter = make()
+        adapter._intake = adapter._closing.wait
+        clock = [1.0]
+        monkeypatch.setattr(module, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+        mail = gmail.deliver()
+        store.advance("1001", [(mail, mail)])
+        store.admit(mail, ALICE, "")
+        store.ready(mail, b"X-Hermes-Reply-Id: saved\r\n\r\nAnswer", "saved")
+        store.sending(mail)
+        async with Host().connected(adapter):
+            find = adapter._client.find_reply
+
+            def slow(*args):
+                result = find(*args)
+                clock[0] += 91
+                if store.get(mail).sends == 1:
+                    assert store.sending(mail, 1)  # a different connection has just sent the reply
+                elif not gmail.sent():
+                    gmail.deliver(labels=["SENT"], headers={"X-Hermes-Reply-Id": "saved"})
+                return result
+            adapter._client.find_reply = slow
+            await adapter._deliver(mail)
+        assert "/messages/send" not in gmail.paths() and store.get(mail).sends == 2
+    asyncio.run(run())
+
+
+def test_the_wait_before_a_second_send_counts_from_the_end_of_the_first(gmail, make, store):
+    """Gmail shows the mail late, and the first send took longer than that wait."""
+    async def run():
+        adapter = make()
+        adapter.RESEND_SECONDS = 1
+        find, begun = type(adapter)._send, []
+
+        def slow(self, row):
+            begun.append(time.monotonic())
+            time.sleep(1.2)
+            try:
+                return find(self, row)
+            finally:
+                begun.append(time.monotonic())
+        adapter._send = slow.__get__(adapter)
+        gmail.fail("/messages/send", drop="before")
+        async with Host(brain(adapter)).connected(adapter):
+            await reaches(store, gmail.deliver())
+        assert len(begun) == 4 and begun[2] - begun[1] >= 1 and len(gmail.sent()) == 1
+    asyncio.run(run())
+
+
+def test_a_reply_that_is_not_in_its_thread_yet_is_not_sent_again(gmail, make, store):
+    """The answer to the send got lost, and Gmail has the mail only in its list of sent mail."""
+    async def run():
+        adapter = make()
+        gmail.hidden = {"/threads"}
+        gmail.fail("/messages/send", drop="after")
+        async with Host(brain(adapter)).connected(adapter):
+            mail = gmail.deliver()
+            await reaches(store, mail)
+            await asyncio.sleep(0.3)
+        assert len(gmail.sent()) == 1 and store.get(mail).sends == 1
+    asyncio.run(run())
+
+
+def test_a_send_that_outlives_its_connection_is_waited_for(gmail, make, store):
+    """The plugin was updated or the gateway connected again while Gmail took its time. A thread can't be stopped."""
+    async def run():
+        first = make()
+        first.CLOSE_SECONDS = 0.1
+        gmail.fail("/messages/send", delay=2.5)
+        arrived = []
+        gmail.on_call = lambda call: arrived.append(time.monotonic()) if call.path == "/messages/send" else None
+        async with Host(brain(first)).connected(first):
+            mail = gmail.deliver()
+            await until(lambda: arrived)
+        hidden = gmail.sent
+        second = make()
+        second.RESEND_SECONDS = 0.1  # over long before the first send is
+        looked = []
+        find = second._gmail
+
+        async def look(fn, *args):
+            if fn.__name__ == "find_reply":
+                looked.append(time.monotonic())
+            return await find(fn, *args)
+        second._gmail = look
+        async with Host(brain(second)).connected(second):
+            await reaches(store, mail)
+        assert len(arrived) == 1 and looked[0] - arrived[0] > 2.4 and len(hidden()) == 1
     asyncio.run(run())
 
 
@@ -749,6 +970,42 @@ def test_a_tool_call_of_a_turn_that_is_over(gmail, make, store, tmp_path):
     asyncio.run(run())
 
 
+def test_which_files_a_mail_can_open(gmail, make, store, tmp_path):
+    """Its own pictures, and what browser_exec just made for it. Not a picture of the mail before."""
+    from hermes_sdk.hooks import ToolFinished, ToolProposed
+    from gmail import adapter as module
+    private, shot, copy = [tmp_path / name for name in ("private.png", "shot.png", "cache/documents/files/blue-coat.png")]
+    copy.parent.mkdir(parents=True)
+    private.write_bytes(b"other bytes")
+
+    def opens(message, path):
+        event = ToolProposed(tool_name="vision_analyze", args={"image_url": str(path), "question": "?"}, turn_id="t-1")
+        return module._guard_tool(of(message, tmp_path), event) is None
+
+    def finished(message, tool, path, **ids):
+        module._note_screenshot(of(message, tmp_path), ToolFinished(
+            tool_name=tool, args={}, result=json.dumps({"output": "", "screenshot_path": str(path)}), **ids))
+
+    async def run():
+        adapter, seen, pictures = make(tools={"allow": ["vision_analyze", "browser_exec"]}), [], []
+
+        async def look(message):
+            pictures.extend(one.path for one in message.media)
+            copy.write_bytes(open(pictures[-1], "rb").read())
+            assert opens(message, copy) and opens(message, "/sandbox/.hermes/cache/documents/files/blue-coat.png")
+            assert not opens(message, "/sandbox/.hermes/cache/documents/files/red-coat.png")
+            finished(message, "terminal", private, turn_id="t-1")
+            finished(message, "browser_exec", private, turn_id="t-0")
+            seen.append([opens(message, one) for one in (*pictures, private, shot)])
+            finished(message, "browser_exec", shot, turn_id="t-1")
+            seen.append([opens(message, one) for one in (*pictures, private, shot)])
+        async with Host(brain(adapter, look)).connected(adapter):
+            for picture in (b"one", b"two"):
+                await reaches(store, gmail.deliver(attachments=[("a.png", "image/png", picture)]))
+        assert seen == [[True, False, False], [True, False, True], [False, True, False, False], [False, True, False, True]]
+    asyncio.run(run())
+
+
 def test_hermes_loads_its_plugins_again(gmail, make, store, tmp_path):
     """The connection stays, but the services it was made with are dead. The new copy may come before the old one goes."""
     from gmail import adapter as module
@@ -770,6 +1027,60 @@ def test_hermes_loads_its_plugins_again(gmail, make, store, tmp_path):
             await reaches(store, gmail.deliver())
             cleanups[1]()
             assert tmp_path.resolve() not in module._HOOKED
+    asyncio.run(run())
+
+
+def test_a_reload_while_a_reply_waits_and_a_pull_is_out(gmail, make, store, hermes):
+    """Neither the mailbox nor the doorbell may hold on to the services of before."""
+    from gmail import adapter as module
+    from gmail.gmail_push import Subscriber
+
+    class Dead:
+        def __getattr__(self, name):
+            raise RuntimeError("plugin activation has been disposed")
+
+    async def run():
+        bell = FakePubSub(gmail)
+        hermes.sign_in("pubsub", "pubsub-refresh-1")
+        adapter = make(watch_topic=bell.topic, subscription="projects/example-project/subscriptions/mail")
+        alive, host = adapter.services, Host(brain(adapter))
+        Subscriber.BACKOFF_SECONDS, before = (0.05, 0.1), Subscriber.BACKOFF_SECONDS
+        try:
+            async with host.connected(adapter):
+                await until(lambda: bell.open)
+                gmail.fail("/messages/send", status=429, times=2)
+                mail = gmail.deliver()
+                await until(lambda: store.get(mail) and store.get(mail).state == "ready")
+                adapter.services = Dead()
+                bell.publish()
+                await until(lambda: store.meta("stream") == "reconnecting")
+                assert gmail.sent() == []
+                module._hooks_in_place(SimpleNamespace(services=alive, on_cleanup=lambda undo: None))
+                await reaches(store, mail)
+                await until(lambda: store.meta("stream") == "streaming" and bell.open)
+                assert len(gmail.sent()) == 1 and bell.most_open == 1
+        finally:
+            Subscriber.BACKOFF_SECONDS = before
+            bell.drop()
+    asyncio.run(run())
+
+
+def test_a_disconnect_does_not_wait_for_a_pull(gmail, make, store, hermes):
+    async def run():
+        bell = FakePubSub(gmail)
+        hermes.sign_in("pubsub", "pubsub-refresh-1")
+        adapter = make(watch_topic=bell.topic, subscription="projects/example-project/subscriptions/mail")
+        async with Host().connected(adapter):
+            await until(lambda: bell.open)
+            began = time.monotonic()
+        assert time.monotonic() - began < 1.5 and store.meta("stream") == "stopped"
+        again = make(watch_topic=bell.topic, subscription="projects/example-project/subscriptions/mail")
+        async with Host().connected(again):
+            await asyncio.sleep(0.5)
+            assert bell.open == bell.most_open == 1
+            bell.drop()
+            await until(lambda: store.meta("stream") == "streaming")
+        bell.drop()
     asyncio.run(run())
 
 
@@ -857,44 +1168,128 @@ def test_a_turn_in_the_wrong_profile_is_not_worked_on(gmail, make, store, tmp_pa
     asyncio.run(run())
 
 
-CLEAN = {"platform": "gmail", "chat_id": "agent@example.com/clean", "profile": "Mail-Clean"}
+def a_profile(home, **config):
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(json.dumps({"plugins": {"enabled": ["gmail-platform"]}, **config}))
 
 
-@pytest.mark.parametrize("gateway, plugins, message", [
-    ({"profile_routes": [CLEAN]}, ["gmail-platform"], ""),
-    ({"profile_routes": [CLEAN]}, ["gmail"], ""),
-    ({"profile_routes": [CLEAN]}, [], "does not have the plugin"),
-    ({"profile_routes": []}, ["gmail"], "needs a clean profile"),
-    ({"profile_routes": [CLEAN], "multiplex_profiles": False}, ["gmail"], "needs a clean profile"),
-    ({"profile_routes": [{**CLEAN, "enabled": False}]}, ["gmail"], "needs a clean profile"),
-    ({"profile_routes": [{**CLEAN, "platform": "telegram"}]}, ["gmail"], "needs a clean profile"),
-    ({"profile_routes": [{**CLEAN, "bot_profile": "other"}]}, ["gmail"], "needs a clean profile"),
-    ({"profile_routes": [{**CLEAN, "profile": "default"}]}, ["gmail"], "needs a clean profile"),
-    ({"profile_routes": [CLEAN, {"platform": "gmail", "user_id": BOB, "profile": "default"}]}, ["gmail"],
-     "needs a clean profile"),
-    ({"profile_routes": [CLEAN, {"platform": "gmail", "profile": "mail-clean"}]}, ["gmail"], "without ignore_rules"),
-    ({"profile_routes": [CLEAN, {"platform": "gmail", "user_id": ALICE, "profile": "mail-clean"}]}, ["gmail"],
-     "without ignore_rules"),
-    ({"profile_routes": [CLEAN, {"platform": "gmail", "thread_id": "x", "profile": "third"}]}, ["gmail"],
-     "names a thread or guild")])
-def test_the_routes(make, store, tmp_path, gateway, plugins, message):
-    """bob has ``ignore_rules``, alice does not."""
-    from gmail import routes
-    clean = tmp_path / "elsewhere"
-    clean.mkdir()
-    (tmp_path / "profiles").mkdir()
-    (tmp_path / "profiles" / "mail-clean").symlink_to(clean)
-    (clean / "config.yaml").write_text(json.dumps({"plugins": {"enabled": plugins}}))
-    (tmp_path / "config.yaml").write_text(json.dumps({"gateway": {"multiplex_profiles": True, **gateway}}))
+CLEAN = {"platform": "gmail", "chat_id": "agent@example.com/clean", "bot_profile": "mail", "profile": "Mail-Clean"}
+ORDINARY = {"platform": "gmail", "chat_id": "agent@example.com", "bot_profile": "mail", "profile": "default"}
+NOT_CLEAN = "ignore_rules needs a clean profile"
+HOST = {"enabled": ["gmail-platform"], "isolation": "host"}
+
+
+@pytest.mark.parametrize("routes, change, homes", [
+    ([CLEAN], {}, ("mail", "mail-clean")),
+    ([CLEAN], {"mail-clean": {"plugins": {"enabled": ["gmail"]}}}, ("mail", "mail-clean")),
+    ([ORDINARY], {}, ("default", "mail")),  # the mailbox is in the clean profile
+    ([CLEAN, ORDINARY], {}, ("default", "mail-clean")),
+    ([CLEAN, {**ORDINARY, "chat_id": None, "user_id": ALICE}], {}, ("default", "mail-clean")),
+    ([CLEAN], {"mail-clean": {"plugins": {}}}, "does not have the plugin"),
+    ([ORDINARY], {"default": {"plugins": {}}}, "does not have the plugin"),
+    ([], {}, NOT_CLEAN), ([CLEAN], {"default": {"gateway": {"profile_routes": [CLEAN]}}}, NOT_CLEAN),
+    ([{**CLEAN, "enabled": False}], {}, NOT_CLEAN), ([{**CLEAN, "platform": "telegram"}], {}, NOT_CLEAN),
+    ([{**CLEAN, "bot_profile": "other"}], {}, NOT_CLEAN), ([{**CLEAN, "bot_profile": None}], {}, NOT_CLEAN),
+    ([{**CLEAN, "profile": "mail"}], {}, NOT_CLEAN), ([{**CLEAN, "profile": "default"}, ORDINARY], {}, NOT_CLEAN),
+    ([CLEAN, {**CLEAN, "chat_id": None, "user_id": BOB, "profile": "mail"}], {}, NOT_CLEAN),
+    ([{**CLEAN, "chat_id": None}], {}, NOT_CLEAN),  # everybody goes to the clean profile
+    ([CLEAN, {**CLEAN, "chat_id": None, "user_id": ALICE}], {}, NOT_CLEAN),  # or alice does
+    ([CLEAN, {"platform": "gmail", "bot_profile": "mail", "thread_id": "x", "profile": "third"}], {},
+     "names a thread or guild"),
+    ([CLEAN], {"mail": {"plugins": HOST}}, "plugins.isolation"),
+    ([CLEAN], {"mail-clean": {"plugins": HOST}}, "plugins.isolation"),
+    ([ORDINARY], {"default": {"plugins": HOST}}, "plugins.isolation")])
+def test_the_routes(make, store, tmp_path, routes, change, homes):
+    """The mailbox is in the profile mail. bob has ``ignore_rules``, alice does not."""
+    from gmail import routes as module
+    folders = {"default": tmp_path, "mail": tmp_path / "profiles" / "mail", "mail-clean": tmp_path / "elsewhere"}
+    a_profile(folders["mail-clean"])
+    a_profile(folders["mail"])
+    (tmp_path / "profiles" / "mail-clean").symlink_to(folders["mail-clean"])
+    a_profile(tmp_path, gateway={"multiplex_profiles": True, "profile_routes": routes})
+    for name, config in change.items():
+        a_profile(folders[name], **{"gateway": {"multiplex_profiles": True, "profile_routes": routes}, **config}
+                  if name == "default" else config)
 
     async def run():
-        host, adapter = Host(), make(senders={BOB: {"ignore_rules": True}})
+        host, adapter = Host(), make(profile="mail", senders={BOB: {"ignore_rules": True}})
         connected = await host.connect(adapter)
-        if not message:
-            assert connected and routes.home(adapter.settings, adapter.services, BOB) == clean.resolve()
-            assert routes.home(adapter.settings, adapter.services, ALICE) == tmp_path.resolve()
+        if isinstance(homes, tuple):
+            assert connected, host.failures
+            assert homes == tuple(next(name for name, home in folders.items() if home.resolve() == module.home(
+                adapter.settings, adapter.services, sender, adapter._routes)) for sender in (ALICE, BOB))
             await adapter.disconnect()
         else:
             [(reason, retryable)] = host.failures
-            assert not connected and message in reason and not retryable and "example.com" not in reason
+            assert not connected and homes in reason and not retryable and "@example.com" not in reason
+    asyncio.run(run())
+
+
+def test_isolation_is_no_trouble_while_all_mail_runs_beside_the_mailbox(make, store, tmp_path):
+    a_profile(tmp_path, plugins=HOST)
+
+    async def run():
+        async with Host().connected(make()):
+            pass
+    asyncio.run(run())
+
+
+def test_the_profile_for_a_mail_is_not_loaded_here(gmail, make, store, tmp_path, caplog):
+    """For example because an administrator set plugins.isolation: host where we can't read it."""
+    from gmail import adapter as module
+
+    async def run():
+        adapter = make()
+        host = Host(brain(adapter))
+        async with host.connected(adapter):
+            del module._HOOKED[tmp_path.resolve()]
+            await reaches(store, gmail.deliver())
+        assert answers(gmail) == [FALLBACK_TEXT] and not host.messages and "plugins.isolation: host" in caplog.text
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("config, secrets, refused", [
+    ({"gateway": {"multiplex_profiles": True}}, {}, True), ({"multiplex_profiles": "yes"}, {}, True),
+    ({}, {"GATEWAY_MULTIPLEX_PROFILES": "1"}, True), ({}, {}, False),
+    ({"gateway": {"multiplex_profiles": False}}, {"GATEWAY_MULTIPLEX_PROFILES": "0"}, False)])
+def test_a_mailbox_in_the_default_profile_of_a_gateway_for_several(gmail, make, store, tmp_path, config, secrets, refused):
+    a_profile(tmp_path, **config)
+    host = Host()
+    assert asyncio.run(host.connect(one := make(secrets=secrets))) is not refused
+    if refused:
+        [(reason, retryable)] = host.failures
+        assert "needs another profile" in reason and not retryable and gmail.requests == []
+        assert asyncio.run(host.connect(make(secrets=secrets, profile="mail"))) is True
+    assert one is not None
+
+
+def test_a_named_mailbox_that_has_its_own_gateway(make, tmp_path):
+    a_profile(tmp_path / "profiles" / "mail", gateway={"standalone": True})
+    host = Host()
+    assert not asyncio.run(host.connect(make(profile="mail")))
+    assert "standalone" in host.failures[0][0] and not host.failures[0][1]
+
+
+def test_a_profile_error_at_connect_needs_a_different_gateway(make, monkeypatch):
+    adapter = make(profile="mail")
+
+    def refused(*args, **kwargs):
+        raise sign_ins.Failed("Cannot renew (an internal profile-scoping bug on the multiplexed gateway)", "refused")
+    monkeypatch.setattr(adapter.services.oauth, "request", refused)
+    host = Host()
+    assert not asyncio.run(host.connect(adapter))
+    [(message, retryable)] = host.failures
+    assert not retryable and "profile that started" in message and "of the default profile" not in message
+
+
+def test_a_route_still_works_with_older_hooks(make, tmp_path):
+    """The default profile registered its hooks before the update."""
+    (tmp_path / "plugins/gmail").mkdir(parents=True)
+    (tmp_path / "plugins/gmail/plugin.yaml").write_text("name: gmail-platform\nversion: 2.0.0\n")
+    a_profile(tmp_path, gateway={"multiplex_profiles": True, "profile_routes": [ORDINARY]})
+
+    async def run():
+        adapter = make(profile="mail")
+        async with Host().connected(adapter):
+            assert await adapter._home(SimpleNamespace(sender=ALICE, gmail_id="a")) == tmp_path.resolve()
     asyncio.run(run())

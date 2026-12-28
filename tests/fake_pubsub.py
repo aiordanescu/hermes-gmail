@@ -1,99 +1,90 @@
-"""A Pub/Sub subscription on 127.0.0.1, spoken to by the real client library.
+"""A Pub/Sub subscription behind the same server as the fake Gmail, as REST.
 
-Set ``PUBSUB_EMULATOR_HOST`` to ``FakePubSub().host`` and the library connects here, without credentials. ``publish()``
-rings the bell, ``fail(code)`` refuses streams until ``heal()``, ``drop()`` breaks the open ones.
+``publish()`` rings the bell, ``fail(status)`` refuses calls until ``heal()``, ``drop()`` breaks the pulls that wait.
+Like Google it hands a message out again when nobody acknowledged it in time.
 """
 
-import queue
 import threading
-from concurrent.futures import ThreadPoolExecutor
-
-import grpc
-from google.pubsub_v1 import types
+import time
 
 
 class FakePubSub:
-    def __init__(self, topic: str = "projects/example-project/topics/mail"):
-        self.topic = topic
+    def __init__(self, google, topic: str = "projects/example-project/topics/mail", *, hold: float = 60,
+                 lease: float = 1):
+        self.topic, self.hold, self.lease = topic, hold, lease
+        self.viewer = True  # whether this sign-in may look at the settings of the subscription
         self.acked: list[str] = []
-        self.beats = 0  # requests after the first one of a stream
-        self.opened = 0  # streams so far
-        self.most_open = 0
-        self._streams: set[queue.Queue] = set()
-        self._refuse_with: grpc.StatusCode | None = None
+        self.pulls = 0  # every pull so far
+        self.waited = 0  # those that were willing to wait
+        self.open = self.most_open = 0  # pulls that wait right now
+        self._messages: dict[str, list] = {}  # ack id: [data, when it may be handed out]
+        self._dropped = 0
+        self._refuse_with: tuple[int, str] | None = None
         self._count = 0
-        self._lock = threading.Lock()
-        self._server = grpc.server(ThreadPoolExecutor(20))
-        self._server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler("google.pubsub.v1.Subscriber", {
-            "StreamingPull": grpc.stream_stream_rpc_method_handler(
-                self._pull, types.StreamingPullRequest.deserialize, types.StreamingPullResponse.serialize),
-            "GetSubscription": grpc.unary_unary_rpc_method_handler(
-                self._get, types.GetSubscriptionRequest.deserialize, types.Subscription.serialize),
-        }),))
-        self.host = f"127.0.0.1:{self._server.add_insecure_port('127.0.0.1:0')}"
-        self._server.start()
+        self._changed = threading.Condition()
+        google.pubsub = self
 
-    @property
-    def open(self) -> int:
-        return len(self._streams)
-
-    def publish(self, data: bytes = b"{}") -> str:
-        self._count += 1
-        ack_id = f"ack-{self._count}"
-        for stream in list(self._streams):
-            stream.put((ack_id, data))
+    def publish(self, data: str = "e30=") -> str:
+        with self._changed:
+            self._count += 1
+            ack_id = f"ack-{self._count}"
+            self._messages[ack_id] = [data, 0.0]
+            self._changed.notify_all()
         return ack_id
 
-    def fail(self, code: grpc.StatusCode) -> None:
-        self._refuse_with = code
+    def fail(self, status: int, reason: str = "") -> None:
+        self._refuse_with = status, reason
         self.drop()
 
     def heal(self) -> None:
         self._refuse_with = None
 
     def drop(self) -> None:
-        for stream in list(self._streams):
-            stream.put(None)
+        with self._changed:
+            self._dropped += 1
+            self._changed.notify_all()
 
-    def close(self) -> None:
-        self.drop()
-        self._server.stop(grace=0).wait()
-
-    def _refused(self, context) -> None:
+    def answer(self, method: str, path: str, body: dict, gone) -> dict | None:
+        """None: hang up."""
+        from fake_gmail import _Refused
+        _, _, verb = path.rpartition("/")[2].partition(":")
+        if verb == "pull":
+            self.pulls += 1
         if self._refuse_with:
-            context.abort(self._refuse_with, "secret detail")
+            raise _Refused(*self._refuse_with)
+        if method == "GET" and not verb:
+            if not self.viewer:
+                raise _Refused(403, "PERMISSION_DENIED")
+            return {"name": path.removeprefix("/v1/"), "topic": self.topic}
+        if verb == "acknowledge":
+            with self._changed:
+                self.acked += body["ackIds"]
+                for ack_id in body["ackIds"]:
+                    self._messages.pop(ack_id, None)
+            return {}
+        assert verb == "pull" and body["maxMessages"] > 0
+        with self._changed:
+            if body.get("returnImmediately"):
+                return self._due()
+            self.waited += 1
+            self.open += 1
+            self.most_open = max(self.most_open, self.open)
+            dropped, end = self._dropped, time.monotonic() + self.hold
+            try:
+                while not gone() and time.monotonic() < end:
+                    if self._dropped != dropped:
+                        return None
+                    if found := self._due():
+                        return found
+                    self._changed.wait(0.05)
+                return {}
+            finally:
+                self.open -= 1
 
-    def _pull(self, requests, context):
-        with self._lock:
-            self.opened += 1
-        self._refused(context)
-        assert next(requests).subscription
-        threading.Thread(target=self._take_acks, args=(requests,), daemon=True).start()
-        stream: queue.Queue = queue.Queue()
-        with self._lock:
-            self._streams.add(stream)
-            self.most_open = max(self.most_open, len(self._streams))
-        context.add_callback(lambda: stream.put(None))
-        try:
-            while item := stream.get():
-                ack_id, data = item
-                yield types.StreamingPullResponse(received_messages=[types.ReceivedMessage(
-                    ack_id=ack_id, message=types.PubsubMessage(data=data, message_id=ack_id))])
-            self._refused(context)
-            if context.is_active():
-                context.abort(grpc.StatusCode.UNAVAILABLE, "secret detail")
-        finally:
-            with self._lock:
-                self._streams.discard(stream)
-
-    def _take_acks(self, requests) -> None:
-        try:
-            for request in requests:
-                self.acked += request.ack_ids
-                self.beats += 1
-        except Exception:  # the stream is over
-            pass
-
-    def _get(self, request, context):
-        self._refused(context)
-        return types.Subscription(name=request.subscription, topic=self.topic)
+    def _due(self) -> dict:
+        now, found = time.monotonic(), []
+        for ack_id, message in self._messages.items():
+            if message[1] <= now:
+                message[1] = now + self.lease
+                found.append({"ackId": ack_id, "message": {"data": message[0], "messageId": ack_id}})
+        return {"receivedMessages": found} if found else {}

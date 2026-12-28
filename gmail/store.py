@@ -189,13 +189,13 @@ class Store:
                             (raw, reply_id, int(time.time()), gmail_id)).rowcount != 1:
                 raise IllegalMove("This mail cannot take a reply")
 
-    def sending(self, gmail_id: str) -> bool:
+    def sending(self, gmail_id: str, previous: int = 0) -> bool:
         """Note that the reply goes out now. False when it must not: there is none waiting, or it went out
-        ``MAX_SENDS`` times already."""
+        ``MAX_SENDS`` times already, or another connection has sent it since we looked."""
         with self._open(write=True) as conn:
             return conn.execute("UPDATE messages SET state = 'sending', sends = sends + 1, updated_at = ?"
-                                " WHERE gmail_id = ? AND state IN ('ready', 'sending') AND sends < ?",
-                                (int(time.time()), gmail_id, MAX_SENDS)).rowcount == 1
+                                " WHERE gmail_id = ? AND state IN ('ready', 'sending') AND sends = ? AND sends < ?",
+                                (int(time.time()), gmail_id, previous, MAX_SENDS)).rowcount == 1
 
     def not_sent(self, gmail_id: str) -> None:
         """Take the last :meth:`sending` back: Gmail certainly did not get it. An earlier send that may have
