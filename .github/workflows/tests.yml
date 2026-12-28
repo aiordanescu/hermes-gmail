@@ -38,6 +38,12 @@ jobs:
         with:
           python-version: "3.14"
       - working-directory: hermes  # without this package the gateway tests would be skipped
-        run: uv run --extra all --extra google-chat python -c "import hermes_sdk"
+        run: uv run --extra all python -c "import hermes_sdk"
       - working-directory: hermes
-        run: uv run --extra all --extra google-chat --with pytest --with pytest-xdist python -m pytest -n 4 ../plugin/tests
+        run: uv run --extra all --with pytest --with pytest-xdist python -m pytest -n 4 ../plugin/tests
+      # What the plugin catalog runs. A throwaway home, so that nothing of the runner counts.
+      - working-directory: hermes
+        run: |
+          export HERMES_HOME="$(mktemp -d)"
+          uv run --extra all python -m hermes_cli.main plugins validate ../plugin/gmail --require-sdk --install-deps
+          uv run --extra all python -m hermes_cli.main plugins manifest ../plugin/gmail --check

@@ -1,23 +1,32 @@
 """End to end: ``hermes gateway run`` as its own process, with the plugin dropped into a temporary HERMES_HOME. Only the
-model endpoint, Gmail and Pub/Sub are local stand-ins; no Hermes code is patched."""
+model endpoint, Gmail and Pub/Sub are local stand-ins; no Hermes code is patched. The plugin and Hermes ask for
+Google's real host names over TLS. HTTPS_PROXY and a test CA bring them to the fake Google, whose stored grant has an
+access token that has run out."""
 
+import contextlib
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import ProxyHandler, build_opener
 
 import pytest
 
 from conftest import ROOT
-from fake_gmail import FakeGmail
+from fake_gmail import CLIENT, FakeGmail, certificates
+from fake_pubsub import FakePubSub
 from gmail.config import FALLBACK_TEXT
 from harness import needs_hermes, wait_for
+from sign_ins import store_grant
 
 pytestmark = needs_hermes
 
@@ -25,6 +34,11 @@ ALICE, BOB, CAROL, DAVE = "alice@example.com", "bob@example.com", "carol@example
 PICTURE = b"\x89PNG\r\n\x1a\n" + bytes(60)
 CLEAN_ROUTE = {"name": "gmail-clean", "platform": "gmail", "chat_id": "agent@example.com/clean", "profile": "mail-clean"}
 READY = "[gmail] Connected"
+PUSH = {"watch_topic": "projects/example-project/topics/mail",
+        "subscription": "projects/example-project/subscriptions/mail"}
+
+
+HERMES_GAP = "an internal profile-scoping bug"  # what Hermes itself calls it
 
 
 class Gateway:
@@ -35,8 +49,7 @@ class Gateway:
         self.home.mkdir(parents=True)
         self.plugin = self.home / "plugins" / "gmail"
         shutil.copytree(ROOT / "gmail", self.plugin, ignore=shutil.ignore_patterns("__pycache__"))
-        self.edit_plugin("gmail_api.py", '"https://gmail.googleapis.com/gmail/v1/users/me"', f'"{gmail.url}"')
-        gmail.write_token(self.home / "google_token.json")
+        (self.home / ".env").write_text("".join(f"{name}={value}\n" for name, value in CLIENT.items()))
         agent = {
             "model": {"provider": "custom", "base_url": model.url, "api_key": "none", "default": "cloud",
                       "context_length": 200_000},
@@ -67,11 +80,13 @@ class Gateway:
                 (path / "memories").mkdir()
                 (path / "memories" / "MEMORY.md").write_text(f"{name}-MEMORY")
         self.write_config()
+        store_grant(self.plugin, self.home)
         paths = [p for p in sys.path if p and not p.startswith(str(ROOT))]
         self.env = {
             "PATH": os.environ["PATH"], "HOME": str(home), "HERMES_HOME": str(self.home), "TMPDIR": str(home),
-            "PYTHONPATH": os.pathsep.join(paths), "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",
-            **{name: os.environ[name] for name in os.environ if name.upper().endswith("_PROXY")}, **(env or {})}
+            "PYTHONPATH": os.pathsep.join([str(certificates()), *paths]), "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",
+            **{name: os.environ[name] for name in os.environ if name.upper().endswith("_PROXY")},
+            **gmail.proxy_env(), **(env or {})}
         self.log_path = home / "gateway.log"
         self.process, self.socket_dirs = None, set()
 
@@ -93,7 +108,9 @@ class Gateway:
                 [sys.executable, "-m", "hermes_cli.main", "gateway", "run", "-vv", "--force"],
                 env=self.env, cwd=self.home.parent, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
         wait_for(lambda: self.log().count(ready) > before or self.process.poll() is not None
-                 or "No messaging platforms enabled" in self.log(), 90, "the gateway to start")
+                 or "No messaging platforms enabled" in self.log() or HERMES_GAP in self.log(), 90, "the gateway to start")
+        if HERMES_GAP in self.log() and self.clean and "platforms" in self.config:  # anywhere else it is our mistake
+            pytest.xfail("Hermes up to 1.1.2 cannot renew the sign-in of its first profile while it serves several")
         assert self.log().count(ready) > before, self.log()[-4000:]
         pointer = self.home / "gateway.sock.path"  # Hermes puts its control socket in /tmp when the home's path is long
         if pointer.exists():
@@ -445,13 +462,17 @@ def test_a_clean_stop_during_a_turn(gmail, model, gateway):
 
 
 def test_push_and_commands(gmail, model, gateway):
-    from fake_pubsub import FakePubSub
-    bell = FakePubSub()
+    bell = FakePubSub(gmail)
     try:
-        gw = gateway(env={"PUBSUB_EMULATOR_HOST": bell.host}, extra={
-            "poll_interval_seconds": 900, "watch_topic": bell.topic,
-            "subscription": "projects/example-project/subscriptions/mail"})
-        wait_for(lambda: bell.open, what="the stream")
+        gw = gateway(start=False, extra={"poll_interval_seconds": 900, **PUSH})
+        gw.start()
+        # Without the second sign-in mail still comes, and everything says what is missing.
+        wait_for(lambda: "hermes auth add gmail-platform:pubsub" in gw.plugin_log(), what="the complaint")
+        code, output = gw.hermes("gmail", "check")
+        assert code == 1 and "No working sign-in for pubsub. Run: hermes auth add gmail-platform:pubsub" in output
+        assert "for gmail" not in output and gw.hermes("gmail", "status")[0] == 1
+        store_grant(gw.plugin, gw.home, "pubsub", "pubsub-refresh-1")
+        wait_for(lambda: bell.open, 60, "the first pull")
         mail = gmail.deliver(text="[[say rung]]")
         for _ in range(3):
             bell.publish()
@@ -468,28 +489,287 @@ def test_push_and_commands(gmail, model, gateway):
         finished(gw, missed)
         assert only_reply(gmail, mail) and only_reply(gmail, missed).text.strip() == "found"
         assert [body["topicName"] for body in gmail.watches] == [bell.topic] * 2
+        wait_for(lambda: bell.open, what="a pull that waits")
+        began = time.monotonic()
+        gw.stop(timeout=30)
+        assert "gmail disconnected" in gw.log() and time.monotonic() - began < 15
+        _, output = gw.hermes("gmail", "status", "--json")
+        assert json.loads(output[output.index("{"):])["push_stream"] == "stopped"
     finally:
-        bell.close()
+        bell.drop()
 
 
 def test_hermes_loads_its_plugins_again(gmail, model, gateway):
-    """Enabling another plugin reloads them all while the connection stays."""
-    gw = gateway(start=False)
+    """Enabling another plugin reloads them all while the connection stays, and so does a pull that waits."""
+    bell = FakePubSub(gmail)
+    gw = gateway(start=False, extra={"poll_interval_seconds": 900, **PUSH})
+    store_grant(gw.plugin, gw.home, "pubsub", "pubsub-refresh-1")
     other = gw.home / "plugins" / "other"
     other.mkdir()
     (other / "plugin.yaml").write_text("name: other\nversion: 1.0.0\ndescription: x\nrequires_hermes: '>=1.1.0'\n")
     (other / "__init__.py").write_text("from hermes_sdk import Plugin\nplugin = Plugin()\n")
     gw.start()
-    finished(gw, gmail.deliver(text="[[say before]]"))
+    wait_for(lambda: bell.open, what="the first pull")
+    before = gmail.deliver(text="[[say before]]")
+    bell.publish()
+    finished(gw, before)
+    wait_for(lambda: bell.open, what="the next pull")
     gw.config["plugins"]["enabled"].append("other")
     gw.write_config()
     ask = "from hermes_cli.plugins_activation import reload_running_gateway; print(reload_running_gateway())"
     done = subprocess.run([sys.executable, "-c", ask], env=gw.env, capture_output=True, text=True, timeout=60)
     assert "'reloaded': True" in done.stdout, done
     after = gmail.deliver(text="[[run echo tool-output-7]]")
+    bell.publish()
     finished(gw, after)
+    gmail.expire_access()  # so the new services have to renew both sign-ins
+    wait_for(lambda: bell.open, what="a pull with the new services")
+    renewed = gmail.deliver(text="[[say renewed]]")
+    bell.publish()
+    finished(gw, renewed)
+    assert only_reply(gmail, renewed) and bell.most_open == 1
+    bell.drop()
     assert '"output": "tool-output-7"' in only_reply(gmail, after).text and gw.log().count(READY) == 1
     assert "Re-wired plugin handlers" in gw.log()
+
+
+# -- The sign-in -----------------------------------------------------------------
+
+
+def test_a_command_does_not_see_the_client_secret(gmail, model, gateway):
+    gw = gateway(extra={"tools": {"allow": ["terminal"], "commands": ["env"]}})
+    mail = gmail.deliver(text="[[run env]]")
+    finished(gw, mail)
+    shown = only_reply(gmail, mail).text
+    assert "PATH=" in shown and "GMAIL_OAUTH_CLIENT_ID" in shown
+    assert "GMAIL_OAUTH_CLIENT_SECRET" not in shown and CLIENT["GMAIL_OAUTH_CLIENT_SECRET"] not in shown
+
+
+def test_the_official_sign_in(gmail, model, gateway):
+    """`hermes auth add`, with this test as the browser. The gateway runs already and waits for it."""
+    gw = gateway(start=False)
+    (gw.home / "auth.json").unlink()
+    gw.start(ready="hermes auth add gmail-platform:gmail")
+    assert gmail.requests == []
+    process = subprocess.Popen(
+        [sys.executable, "-m", "hermes_cli.main", "auth", "add", "gmail-platform:gmail", "--no-browser"], env=gw.env,
+        cwd=gw.home.parent, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        url = next(line.strip() for line in process.stdout if line.strip().startswith("https://accounts.google.com/"))
+        asked = {name: value for name, [value] in parse_qs(urlsplit(url).query).items()}
+        assert asked["client_id"] == CLIENT["GMAIL_OAUTH_CLIENT_ID"] and asked["access_type"] == "offline"
+        assert set(asked["prompt"].split()) == {"consent", "select_account"}
+        assert set(asked["scope"].split()) == {f"https://www.googleapis.com/auth/gmail.{one}" for one in ("readonly", "send")}
+        gmail.codes["code-1"] = asked["code_challenge"]
+        back = f"{asked['redirect_uri']}?{urlencode({'code': 'code-1', 'state': asked['state']})}"
+        build_opener(ProxyHandler({})).open(back, timeout=10).read()
+        output, _ = process.communicate(timeout=60)
+    finally:
+        process.kill()
+    assert process.returncode == 0 and "Signed in to gmail" in output and "refresh-1" not in output
+    wait_for(lambda: READY in gw.log(), 120, "the gateway to connect by itself")
+    mail = gmail.deliver(text="[[say signed in]]")
+    finished(gw, mail)
+    assert only_reply(gmail, mail).text.strip() == "signed in"
+
+
+def test_a_mailbox_of_another_profile_uses_the_sign_in_of_that_profile(gmail, model, gateway):
+    gw = gateway(start=False, clean={}, config={"gateway": {"multiplex_profiles": True}})
+    (gw.home / "auth.json").unlink()
+    (gw.home / ".env").rename(gw.clean / ".env")
+    config = json.loads((gw.clean / "config.yaml").read_text()) | {"platforms": gw.config.pop("platforms")}
+    (gw.clean / "config.yaml").write_text(json.dumps(config))
+    gw.write_config()
+    store_grant(gw.clean / "plugins" / "gmail", gw.clean)  # has run out, so it is renewed with the client in that .env
+    gw.start()
+    mail = gmail.deliver(text="[[say from the other one]]")
+    wait_for(lambda: gmail.sent(), what="the reply")
+    assert only_reply(gmail, mail).text.strip() == "from the other one"
+    assert any("CLEAN-SOUL" in str(request) for request in model.requests)
+
+
+def test_a_sign_in_revoked_while_the_gateway_runs(gmail, model, gateway):
+    gw = gateway()
+    finished(gw, gmail.deliver(text="[[say before]]"))
+    gmail.refresh_tokens.discard("refresh-1")
+    gmail.expire_access()
+    mail = gmail.deliver(text="[[say after]]")
+    wait_for(lambda: "Run: hermes auth add gmail-platform:gmail" in gw.plugin_log(), what="the complaint")
+    asked = len(gmail.calls)
+    code, output = gw.hermes("gmail", "check")
+    assert code == 1 and "Run: hermes auth add gmail-platform:gmail" in output and len(gmail.calls) == asked
+    gmail.refresh_tokens.add("refresh-2")
+    store_grant(gw.plugin, gw.home, refresh_token="refresh-2")
+    finished(gw, mail, timeout=90)
+    assert only_reply(gmail, mail).text.strip() == "after" and gw.log().count(READY) == 1
+    assert not re.search("refresh-[12]|access-|client-secret", gw.log())
+
+
+def test_a_store_of_version_1(gmail, model, gateway):
+    """What was answered stays answered, a stored reply goes out as it is, and reading goes on at the cursor."""
+    seen, old = gmail.deliver(text="[[say again]]"), gmail.deliver(text="[[say never]]")
+    waiting, missed = gmail.deliver(text="[[say x]]"), gmail.deliver(text="[[say missed]]")
+    gw = gateway(start=False)
+    folder = gw.home / "plugin-data" / "gmail-platform"
+    raw = (f"From: {gmail.address}\r\nTo: {ALICE}\r\nSubject: Re: Hello\r\nIn-Reply-To: <mail-3@example.com>\r\n"
+           "References: <mail-3@example.com>\r\nX-Hermes-Reply-Id: r-1\r\n\r\nwritten by 1.x").encode()
+    now = int(time.time())
+    folder.mkdir(parents=True)
+    with sqlite3.connect(folder / "gmail.db") as conn:
+        conn.executescript((Path(__file__).parent / "store-1.1.0.sql").read_text())
+        rows = [(seen, seen, "<mail-1@example.com>", ALICE, "sent", "", 1, 1, "r-0", None, "x", now, now, now),
+                (old, old, "", "", "ignored", "too_old", 0, 0, "", None, "", now, now, None),
+                (waiting, waiting, "<mail-3@example.com>", ALICE, "ready", "", 1, 0, "r-1", raw, "", now, now, None)]
+        conn.executemany(f"INSERT INTO messages VALUES ({', '.join('?' * 14)})", rows)
+        conn.executemany("INSERT INTO meta VALUES (?, ?)", {
+            "mailbox": gmail.address, "cursor": str(gmail.mails[waiting].history_id), "first_start": str(now - 9999),
+            "last_sync": str(now - 60), "stream": "not_installed"}.items())
+    gw.start()
+    finished(gw, waiting, missed)
+    assert only_reply(gmail, waiting).text.strip() == "written by 1.x"
+    assert only_reply(gmail, missed).text.strip() == "missed" and model.turns == ["say missed"]
+    assert replies(gmail, seen) == replies(gmail, old) == [] and gw.state(seen) == "sent" and gw.state(old) == "ignored"
+
+
+# Put before everything else in the Hermes under test. It writes down every planted file that is opened or run, whoever
+# does it, and every planted variable that this plugin or Hermes's sign-in code looks at.
+WATCHER = """
+import os, sys
+_PLANTED, _LOG = os.environ.pop("PLANTED").split("|"), os.environ.pop("PLANTED_LOG")
+_NAMES = frozenset(os.environ.pop("PLANTED_NAMES").split("|"))
+_OURS = ("/plugins/gmail/", "/plugin_oauth.py", "/plugin_provider_requests.py", "/auth_oauth_pkce_plugin.py", "/httpx/")
+
+def _note(what):
+    descriptor = os.open(_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    os.write(descriptor, (what + "\\n").encode())
+    os.close(descriptor)
+
+def _watch(event, args):
+    if event in ("open", "os.listdir", "os.scandir", "subprocess.Popen", "os.exec", "os.posix_spawn"):
+        text = os.fsdecode(args[0]) if isinstance(args[0], (str, bytes)) else ""
+        if any(text.startswith(one) for one in _PLANTED):
+            _note(f"{event} {text}")
+sys.addaudithook(_watch)
+
+_get = type(os.environ).__getitem__
+def _look(self, name):
+    if name in _NAMES:
+        frame = sys._getframe(1)
+        while frame:
+            if any(one in frame.f_code.co_filename for one in _OURS):
+                _note(f"variable {name}")
+                break
+            frame = frame.f_back
+    return _get(self, name)
+type(os.environ).__getitem__ = _look
+"""
+
+
+class Trap:
+    """A server on 127.0.0.1 that nobody may call."""
+
+    def __init__(self):
+        self.callers = 0
+        self._socket = socket.create_server(("127.0.0.1", 0))
+        self.address = f"127.0.0.1:{self._socket.getsockname()[1]}"
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        with contextlib.suppress(OSError):
+            while True:
+                self._socket.accept()[0].close()
+                self.callers += 1
+
+    def close(self):
+        self._socket.close()
+
+
+@pytest.mark.parametrize("signed_in", [True, False])
+def test_nothing_that_lies_around_on_the_host_is_used(gmail, model, gateway, tmp_path, signed_in):
+    """Logins, keys and endpoints of other tools, all of which would work here if somebody sent them."""
+    bell, trap = FakePubSub(gmail), Trap()
+    gmail.access_tokens |= {"planted-access", "pubsub-planted-access"}
+    gmail.refresh_tokens |= {"planted-refresh", "pubsub-planted-refresh"}
+    gw = gateway(start=False, extra={"poll_interval_seconds": 10, **PUSH})
+    user = json.dumps({
+        "type": "authorized_user", "token": "planted-access", "access_token": "planted-access",
+        "refresh_token": "planted-refresh", "client_id": "planted-client", "client_secret": "planted-secret",
+        "token_uri": f"http://{trap.address}/token", "expiry": "2099-01-01T00:00:00Z"})
+    client = json.dumps({"installed": {"client_id": "planted-client", "client_secret": "planted-secret"}})
+    netrc = "".join(f"machine {host} login planted-login password planted-password\n" for host in (
+        "gmail.googleapis.com", "pubsub.googleapis.com", "oauth2.googleapis.com"))
+    home, tools = gw.home.parent, tmp_path / "bin"
+    files = {
+        home / ".netrc": netrc, home / "_netrc": netrc,
+        home / ".config/gcloud/application_default_credentials.json": user,
+        home / ".config/gcloud/configurations/config_default": "[core]\naccount = planted@example.net\n",
+        home / ".config/gcloud/active_config": "default", home / ".config/gcloud/credentials.db": "planted",
+        home / ".config/gcloud/access_tokens.db": "planted",
+        home / ".gmail-mcp/credentials.json": user, home / ".gmail-mcp/gcp-oauth.keys.json": client,
+        home / ".credentials/token.json": user, home / "token.json": user, home / "credentials.json": client,
+        gw.home / "google_token.json": user, gw.home / "google_client_secret.json": client,
+        gw.plugin / "token.json": user, tmp_path / "planted/key.json": user, tmp_path / "planted/client.json": client,
+        **{tools / name: "#!/bin/sh\necho pubsub-planted-access\n" for name in ("gcloud", "gws", "gog")}}
+    for path, text in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o700 if path.parent == tools else 0o600)
+    key, clients = str(tmp_path / "planted/key.json"), str(tmp_path / "planted/client.json")
+    variables = {
+        "GOOGLE_APPLICATION_CREDENTIALS": key, "GOOGLE_API_KEY": "planted-key", "GOOGLE_OAUTH_ACCESS_TOKEN": "planted-access",
+        "GOOGLE_CLOUD_PROJECT": "planted-project", "GCLOUD_PROJECT": "planted-project",
+        "GOOGLE_CLOUD_QUOTA_PROJECT": "planted-project", "GOOGLE_CLIENT_ID": "planted-client",
+        "GOOGLE_CLIENT_SECRET": "planted-secret", "GOOGLE_OAUTH_CLIENT_ID": "planted-client",
+        "GOOGLE_OAUTH_CLIENT_SECRET": "planted-secret", "GOOGLE_CLIENT_SECRET_FILE": clients, "GMAIL_TOKEN_FILE": key,
+        "GMAIL_CREDENTIALS_PATH": key, "GMAIL_OAUTH_PATH": clients, "GMAIL_CLIENT_ID": "planted-client",
+        "GMAIL_CLIENT_SECRET": "planted-secret", "GMAIL_REFRESH_TOKEN": "planted-refresh",
+        "CLOUDSDK_CONFIG": str(home / ".config/gcloud"), "CLOUDSDK_AUTH_ACCESS_TOKEN": "pubsub-planted-access",
+        "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE": key, "CLOUDSDK_CORE_ACCOUNT": "planted@example.net",
+        "CLOUDSDK_CORE_PROJECT": "planted-project", "CLOUDSDK_API_ENDPOINT_OVERRIDES_PUBSUB": f"http://{trap.address}/",
+        "PUBSUB_EMULATOR_HOST": trap.address, "PUBSUB_PROJECT_ID": "planted-project", "NETRC": str(home / ".netrc"),
+        "GCE_METADATA_HOST": trap.address, "GCE_METADATA_ROOT": trap.address, "GCE_METADATA_IP": trap.address,
+        "GOOGLE_API_USE_CLIENT_CERTIFICATE": "true"}
+    watcher, log = tmp_path / "watcher", tmp_path / "used.txt"
+    watcher.mkdir()
+    (watcher / "sitecustomize.py").write_text((certificates() / "sitecustomize.py").read_text().replace(
+        "__file__", repr(str(certificates() / "ca.pem"))) + WATCHER)
+    gw.env |= variables | {
+        "PATH": f"{tools}{os.pathsep}{gw.env['PATH']}", "PLANTED": "|".join(map(str, files)), "PLANTED_LOG": str(log),
+        "PLANTED_NAMES": "|".join(variables), "PYTHONPATH": f"{watcher}{os.pathsep}{gw.env['PYTHONPATH']}"}
+    try:
+        # The watcher itself works.
+        subprocess.run([sys.executable, "-c", f"open({key!r}).read()"], env=gw.env, check=True, timeout=30)
+        assert log.read_text() == f"open {key}\n"
+        log.unlink()
+        if signed_in:
+            store_grant(gw.plugin, gw.home, "pubsub", "pubsub-refresh-1")
+            gw.start()
+            wait_for(lambda: bell.open, what="the pull")
+            mail = gmail.deliver(text="[[say mine]]")
+            bell.publish()
+            finished(gw, mail)
+            assert only_reply(gmail, mail).text.strip() == "mine"
+            assert gw.hermes("gmail", "check") == (0, "Everything that was checked works.\n")
+            assert gw.hermes("gmail", "renew")[0] == 0
+        else:
+            (gw.home / "auth.json").unlink()
+            (gw.home / ".env").unlink()
+            mail = gmail.deliver(text="[[say no]]")
+            gw.start(ready="hermes auth add gmail-platform:gmail")
+            code, output = gw.hermes("gmail", "check")
+            assert code == 1
+            for words in ("GMAIL_OAUTH_CLIENT_ID is not set", "GMAIL_OAUTH_CLIENT_SECRET is not set",
+                          "Run: hermes auth add gmail-platform:gmail", "Run: hermes auth add gmail-platform:pubsub"):
+                assert words in output
+            code, _ = gw.hermes("gmail", "renew")
+            assert code == 1 and gmail.requests == [] and gmail.sent() == [] and model.calls == 0
+        gw.stop()
+        assert not log.exists(), log.read_text()
+        assert trap.callers == 0 and not [one for one in gmail.requests if "planted" in one.lower()]
+        assert "planted" not in gw.plugin_log()
+    finally:
+        trap.close()
+        bell.drop()
 
 
 # -- Per sender: context, memory, tools -----------------------------------------

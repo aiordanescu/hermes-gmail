@@ -9,9 +9,8 @@ from typing import Any, Optional
 from hermes_sdk import Services
 from ruamel.yaml import YAML, YAMLError
 
-from .config import ConfigError, Settings
+from .config import PLUGIN, ConfigError, Settings
 
-PLUGIN = "gmail-platform"
 _CLEAN = "/clean"
 _WEIGHTS = {"user_id": 16, "chat_id": 4}  # Hermes takes the most specific route
 

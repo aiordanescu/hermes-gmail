@@ -1,7 +1,10 @@
 name: gmail-platform
 label: Gmail
-kind: platform
-version: 1.1.0
+# It is a platform, and `kind: platform` belongs here. But Hermes up to 1.1.2 then takes the two client variables
+# below for its own and refuses the sign-in (NousResearch/hermes-agent issue 151208). An installed plugin registers
+# its platform the same way with either kind. Back to `platform` when a released Hermes has the fix.
+kind: standalone
+version: 2.0.0
 requires_hermes: ">=1.1.0"
 description: >
   Gmail gateway adapter for Hermes Agent.
@@ -10,17 +13,44 @@ description: >
   look at its headers. New mail is announced by Pub/Sub or found by polling. Only
   outbound connections are made.
 author: aiordanescu
-# Installed by `hermes plugins enable`, not by a gateway start.
-python_dependencies:
-  - "google-auth>=2.40,<3"
-  - "google-cloud-pubsub>=2.44,<3"
-  - "requests>=2.32,<3"
 provides_hooks:
   - on_session_end
   - post_llm_call
   - pre_background_review
   - pre_llm_call
   - pre_tool_call
+# Hermes signs in, keeps the grants and puts the token on requests to the hosts below. The plugin never sees one.
+# Two sign-ins, so that nobody who only polls has to grant Pub/Sub, and so that another Google account may own the
+# Cloud project. Google hands out a refresh token only with access_type=offline and an explicit consent.
+oauth:
+  - id: gmail
+    authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+    token_url: https://oauth2.googleapis.com/token
+    scopes:
+      - https://www.googleapis.com/auth/gmail.readonly
+      - https://www.googleapis.com/auth/gmail.send
+    client_id_env: GMAIL_OAUTH_CLIENT_ID
+    client_secret_env: GMAIL_OAUTH_CLIENT_SECRET
+    hosts: [gmail.googleapis.com]
+    authorize_params: {access_type: offline, prompt: "consent select_account"}
+  - id: pubsub
+    authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+    token_url: https://oauth2.googleapis.com/token
+    scopes:
+      - https://www.googleapis.com/auth/pubsub
+    client_id_env: GMAIL_OAUTH_CLIENT_ID
+    client_secret_env: GMAIL_OAUTH_CLIENT_SECRET
+    hosts: [pubsub.googleapis.com]
+    authorize_params: {access_type: offline, prompt: "consent select_account"}
+requires_env:
+  - name: GMAIL_OAUTH_CLIENT_ID
+    description: "Client ID of your own Google OAuth client, type Desktop app"
+    url: https://console.cloud.google.com/auth/clients
+    secret: false
+  - name: GMAIL_OAUTH_CLIENT_SECRET
+    description: "Client secret of the same OAuth client"
+    url: https://console.cloud.google.com/auth/clients
+    secret: true
 # Everything else is set in config.yaml under platforms.gmail.extra.
 optional_env:
   - name: GMAIL_ALLOWED_USERS

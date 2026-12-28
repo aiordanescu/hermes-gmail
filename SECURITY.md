@@ -59,8 +59,25 @@ got a copy and writes back quotes the answer into their own conversation, which 
 
 ## Secrets and data
 
-- The token and client files are only read. Access tokens stay in memory. When the token file gets another sign-in, it is used only if it belongs to the same mailbox.
+- Hermes signs in to Google, stores the sign-in in its `auth.json`, renews it and puts the token on each request. It sends tokens only to the host that `plugin.yaml` names for that sign-in. The plugin never
+  gets a token, and reads neither that file nor the client secret.
+- There are two sign-ins. The one for Gmail can read and send mail, and can't change or delete it. The one for Pub/Sub is only needed for push. Google's only permission for it covers all of Pub/Sub that
+  the account can reach, so an account with nothing but *Pub/Sub Subscriber* on the one subscription is safest.
+- When somebody signs in again while the gateway runs, the plugin first asks Gmail whose mailbox it is. It neither reads nor answers mail in another one.
 - The plugin's own log lines contain ids and reason codes, but no addresses, subjects, text or tokens. With debug logging, a traceback can contain text of a mail.
 - Hermes itself logs the names of its chats, here the agent's own address, and shows settings such as `GMAIL_ALLOWED_USERS` on its dashboard. Treat both as private.
 - The state file is readable by its owner only. It keeps the text of a reply until it is sent, and the sender's address with the ids.
 - Attached images are deleted after the turn.
+
+## Nothing it finds on the machine
+
+The plugin uses the sign-ins and the client of its own Hermes profile, and its own settings. If one is missing, it stops with a message that names the command to run. It never falls back to something else: not to
+Google's Application Default Credentials, `GOOGLE_*` or `CLOUDSDK_*` variables, the login of `gcloud`, a metadata server, `PUBSUB_EMULATOR_HOST`, `~/.netrc` or the token files and OAuth clients of
+other tools. A test plants all of these on a machine and shows that they are neither read nor sent, with a sign-in and without one.
+
+Hermes sends the requests, and like every request of Hermes these follow some settings of the machine that the plugin can't see or change:
+
+- **Proxies:** `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, and the proxy set in macOS or Windows. The proxy sees which host is called, but not the content. A login inside the proxy's address goes to the proxy.
+- **Certificates:** those the operating system trusts, and in addition `SSL_CERT_FILE` and `SSL_CERT_DIR`. Whoever can add one there and sits on the way can read the traffic, the token included.
+- **Variables:** Hermes looks for `GMAIL_OAUTH_CLIENT_ID` and `GMAIL_OAUTH_CLIENT_SECRET` in the profile's `.env` first, and can then take them from the environment the gateway was started with. No other names are
+  used.

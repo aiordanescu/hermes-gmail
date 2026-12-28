@@ -11,9 +11,10 @@ from hermes_sdk import CliArgument, CliContext, CliResult, Plugin, Services
 from hermes_sdk.commands import CliValue
 
 from . import config, routes
-from .credentials import TokenSource
-from .gmail_api import ApiError, GmailClient
+from .errors import ApiError
+from .gmail_api import GmailClient
 from .gmail_push import BROKEN, subscription_problem
+from .sign_in import CLIENT_VARIABLES, Account, SignInNeeded
 from .store import UNFINISHED, Store, StoreError, open_readonly
 
 commands = Plugin()
@@ -28,8 +29,21 @@ def _settings(services: Services) -> config.Settings:
     return config.load(services.settings.platform("gmail").extra, services.profile_home)
 
 
-def _client(settings: config.Settings) -> GmailClient:
-    return GmailClient(TokenSource(settings.token_file, settings.client_secret_file))
+def _account(ctx: CliContext, client: str) -> Account:
+    return Account(lambda: ctx.services, client)
+
+
+def _sign_in_problem(account: Account) -> str:
+    """What is wrong with a sign-in as far as Hermes knows."""
+    try:
+        found = account.status()
+    except SignInNeeded as exc:
+        return f"No working sign-in for {account.client}. Run: {exc.command}"
+    except ApiError as exc:
+        return f"Cannot look at the sign-in for {account.client}: {exc.reason}"
+    return "" if found.refreshable else (
+        f"The sign-in for {account.client} ends within the hour, because Google gave nothing to renew it with."
+        f" Run: {account.command}")
 
 
 def _no_store(services: Services, exc: StoreError) -> str:
@@ -52,7 +66,7 @@ def _watch_problem(settings: config.Settings, expiry: float) -> list[str]:
 def status(ctx: CliContext, args: Mapping[str, CliValue]) -> CliResult:
     try:
         store = open_readonly(store_path(ctx.services))
-        found, problems = _state(store)
+        found, problems = _state(store, _account(ctx, "pubsub"))
     except StoreError as exc:
         found, problems = {}, [_no_store(ctx.services, exc)]
     else:
@@ -73,7 +87,7 @@ def _plain(value: Any) -> str:
     return ", ".join(value) or "none" if isinstance(value, list) else value or "never"
 
 
-def _state(store: Store) -> tuple[dict[str, Any], list[str]]:
+def _state(store: Store, pubsub: Account) -> tuple[dict[str, Any], list[str]]:
     def moment(key: str) -> Optional[str]:
         return _moment(float(store.meta(key) or 0))
 
@@ -86,7 +100,8 @@ def _state(store: Store) -> tuple[dict[str, Any], list[str]]:
               if (row := store.get(one)) and row.updated_at > time.time() - RECENT_SECONDS]
     problems = [f"{len(recent)} replies of the last days are not confirmed or not as meant"] if recent else []
     if found["push_stream"] in BROKEN:
-        problems.append(f"Push notifications do not work: {found['push_stream']}")
+        problems.append(f"Push notifications do not work: {found['push_stream']}" + (
+            f". Run: {pubsub.command}" if found["push_stream"] == "bad_credentials" else ""))
     return found, problems
 
 
@@ -100,7 +115,7 @@ def _overdue(store: Store, settings: config.Settings) -> list[str]:
     return problems
 
 
-@commands.cli_command("gmail check", "Try the settings, the sign-in, the subscription and the watch; changes nothing")
+@commands.cli_command("gmail check", "Try the settings, the sign-ins, the subscription and the watch; changes nothing")
 def check(ctx: CliContext, args: Mapping[str, CliValue]) -> CliResult:
     try:
         settings = _settings(ctx.services)
@@ -112,12 +127,21 @@ def check(ctx: CliContext, args: Mapping[str, CliValue]) -> CliResult:
         problems.append("allowed_domains needs GMAIL_ALLOW_ALL_USERS=true, which opens only Hermes's own second gate")
     if problem := routes.problem(settings, ctx.services):
         problems.append(problem[0].upper() + problem[1:])
-    try:
-        if str(_client(settings).profile().get("emailAddress", "")).lower() != settings.address:
-            problems.append("The sign-in in token_file belongs to another mailbox than address")
-    except ApiError as exc:
-        problems.append(f"Cannot read the mailbox: {exc}")
-    if settings.subscription and (state := subscription_problem(settings)):
+    for name in CLIENT_VARIABLES:
+        if not (ctx.services.secrets.get(name) or "").strip():
+            problems.append(f"{name} is not set. Put it into the .env file of this profile")
+    gmail, pubsub = _account(ctx, "gmail"), _account(ctx, "pubsub")
+    if problem := _sign_in_problem(gmail):
+        problems.append(problem)
+    else:
+        try:
+            if str(GmailClient(gmail).profile().get("emailAddress", "")).lower() != settings.address:
+                problems.append(f"The sign-in for gmail belongs to another mailbox than address. Run: {gmail.command}")
+        except ApiError as exc:
+            problems.append(f"Cannot read the mailbox: {exc}")
+    if settings.subscription and (problem := _sign_in_problem(pubsub)):
+        problems.append(problem)
+    elif settings.subscription and (state := subscription_problem(pubsub, settings)):
         if state == "permission_denied":  # reading messages and looking at the subscription are separate rights
             notes.append("This sign-in may not look at the subscription, so its topic was not compared")
         else:
@@ -141,7 +165,7 @@ def renew(ctx: CliContext, args: Mapping[str, CliValue]) -> CliResult:
         settings, store = _settings(ctx.services), _existing_store(ctx.services)
         if not settings.watch_topic:
             return CliResult("There is no watch_topic, so there is no watch. The gateway polls.", 1)
-        client = _client(settings)
+        client = GmailClient(_account(ctx, "gmail"))
         if str(client.profile().get("emailAddress", "")).lower() != settings.address:
             return CliResult("The watch was not renewed: the sign-in belongs to another mailbox than address.", 1)
         _, expiry = client.watch(settings.watch_topic)

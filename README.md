@@ -15,7 +15,7 @@ An agent with a mail address gets mail from strangers, and a sender's name and a
 - **Only reading tools, unless you allow more.** By default mail can search the web, look at its pictures and use installed skills. Every other tool, script and command has to be named. (Memory has a switch of its own, below.) Approval prompts are answered with no, and `/commands` in a mail are just text.
 - **Memory is up to you, per sender.** Start somebody without the agent's own context, keep their mail out of its memory, or both. See [What a sender gets](#what-a-sender-gets).
 - **Conversations stay apart.** Every sender and thread has a session of its own.
-- **Your Google sign-in is only read**, never changed, so other tools can share it. There is no public port and no webhook.
+- **Hermes keeps the Google sign-in.** The plugin never sees a password or token, and it doesn't use logins it finds on the machine. There is no public port and no webhook.
 - **A typo stops the channel** instead of quietly opening it: an unknown or empty setting is an error.
 
 No filter makes a model immune to what it reads. [SECURITY.md](SECURITY.md) says what is checked, in which order, and what is left to you.
@@ -34,19 +34,26 @@ It uses the Gmail API and the Hermes plugin SDK (`hermes_sdk`), so it needs Herm
 
 Give the agent a mailbox of its own. Never use your personal one: the agent answers from it.
 
-1. **Google Cloud project.** Enable the Gmail API, set up the OAuth consent screen (Internal for Workspace; an External app in Testing loses
-   its token after 7 days), and create an OAuth client of type "Desktop app". Save its JSON as `~/.hermes/google_client_secret.json`.
-2. **Token.** Sign in as the agent's mailbox and save the authorized-user JSON as `~/.hermes/google_token.json`. The Google Workspace skill
-   of Hermes writes exactly this file, and the plugin can share it: it only reads the file and never changes it. The scope
-   `gmail.modify` covers everything; `gmail.readonly` plus `gmail.send` is the minimum.
-3. **Install and enable.**
+1. **Google Cloud project.** In the [Cloud console](https://console.cloud.google.com/), create or choose a project and enable the
+   [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com).
+2. **Consent screen**, under [Google Auth Platform](https://console.cloud.google.com/auth/overview). Choose *Internal* if the mailbox belongs to your Google Workspace. Otherwise
+   choose *External* and publish the app: while it is in *Testing*, Google ends every sign-in after 7 days. Google then warns at the sign-in that it hasn't verified the app. It is your own app, so
+   you can go on.
+3. **OAuth client.** Under [Clients](https://console.cloud.google.com/auth/clients), create one of type *Desktop app*. Copy its client ID and client secret.
+4. **Install and enable.** The installer asks for the client ID and the secret and saves them in `~/.hermes/.env`, as `GMAIL_OAUTH_CLIENT_ID` and `GMAIL_OAUTH_CLIENT_SECRET`.
 
    ```sh
    hermes plugins install aiordanescu/hermes-gmail/gmail
    hermes plugins enable gmail-platform
    ```
 
-4. **Settings** in `~/.hermes/config.yaml`, then restart the gateway with `hermes gateway restart`:
+5. **Sign in** as the agent's mailbox. Tick every permission Google shows: Hermes doesn't save a sign-in that lacks one.
+
+   ```sh
+   hermes auth add gmail-platform:gmail
+   ```
+
+6. **Settings** in `~/.hermes/config.yaml`, then restart the gateway with `hermes gateway restart`:
 
    ```yaml
    platforms:
@@ -57,35 +64,59 @@ Give the agent a mailbox of its own. Never use your personal one: the agent answ
          allow_from: [alice@example.com, bob@example.org]
    ```
 
-`hermes gmail check` lists everything that is still wrong. Mail that arrived before the first start is never answered.
+`hermes gmail check` lists everything that is still wrong, with the command that repairs it. Mail that arrived before the first start is never answered.
+
+The sign-in may read mail (`gmail.readonly`) and send it (`gmail.send`). It can't change or delete any. `hermes auth status`, `refresh` and `logout`, each with `gmail-platform:gmail`, show,
+renew and remove it. If you signed in with the wrong mailbox, sign in again and restart the gateway.
+
+**On a server without a browser**, add `--no-browser` and open the printed address on your own computer. At the end Google sends your browser to `127.0.0.1`, which is the server, so do one of these:
+
+- Run the `ssh -N -L ...` command that Hermes prints on your own computer, before you open the address.
+- Or let that last page fail to load, copy its whole address and paste it into the terminal where Hermes waits.
 
 ### Push
 
 Without this the plugin polls every five minutes. With it, Gmail tells the gateway about new mail within seconds. The topic and the subscription must be in the
-same project as the OAuth client.
+same project as the OAuth client. In the Cloud console:
+
+1. Enable the [Pub/Sub API](https://console.cloud.google.com/apis/library/pubsub.googleapis.com).
+2. Create a [topic](https://console.cloud.google.com/cloudpubsub/topic/list), `gmail-events`, without a default subscription.
+3. In the permissions of the topic, give `gmail-api-push@system.gserviceaccount.com` the role *Pub/Sub Publisher*. That is how Gmail announces mail.
+4. Create a [subscription](https://console.cloud.google.com/cloudpubsub/subscription/list) to it, `hermes-gmail`, with delivery type *Pull* and no expiration.
+
+Then sign in for Pub/Sub. This may be another Google account than the mailbox, for example the one that owns the project. It needs the role *Pub/Sub Subscriber* on the subscription, which owners
+have.
 
 ```sh
-gcloud pubsub topics create gmail-events
-gcloud pubsub subscriptions create hermes-gmail --topic gmail-events --expiration-period never
-gcloud pubsub topics add-iam-policy-binding gmail-events \
-    --member serviceAccount:gmail-api-push@system.gserviceaccount.com --role roles/pubsub.publisher
+hermes auth add gmail-platform:pubsub
 ```
 
 ```yaml
       extra:
         watch_topic: projects/example-project/topics/gmail-events
         subscription: projects/example-project/subscriptions/hermes-gmail
-        pubsub_credentials: {mode: service_account, file: /path/to/key.json}
 ```
 
-| `mode` | Credentials for Pub/Sub |
-| --- | --- |
-| `adc` (default) | Application Default Credentials; no `file` |
-| `service_account` | A service account key with `roles/pubsub.subscriber` on the subscription |
-| `authorized_user` | An OAuth user token with the Pub/Sub scope. The file needs no `type` field |
+Google has no narrower permission for this than all of Pub/Sub that the account can reach. An account that has only this one role keeps it small.
 
 A notification only wakes the gateway. What is new comes from Gmail's history, so a lost or repeated notification changes nothing. The plugin renews
-Gmail's watch every day and still looks by itself every 15 minutes.
+Gmail's watch every day and still looks by itself every 15 minutes. If the Pub/Sub sign-in is missing or ends, the plugin polls, and `hermes gmail status` says so.
+
+### Coming from 1.x
+
+Version 2.0 no longer reads token files, service account keys or Google's Application Default Credentials. Hermes signs in instead. If you use `ignore_rules` or
+`gateway.multiplex_profiles`, don't update yet: [Hermes 1.1.2 and older can't renew the new sign-in there](#what-a-sender-gets).
+
+1. Stop the gateway, then update the plugin: `hermes plugins update gmail-platform`.
+2. Put the client ID and the client secret into `~/.hermes/.env` as `GMAIL_OAUTH_CLIENT_ID` and `GMAIL_OAUTH_CLIENT_SECRET`. You can use the OAuth client you have, if its type is *Desktop app*: both
+   are in its JSON file.
+3. Run `hermes auth add gmail-platform:gmail` and, if you use push, `hermes auth add gmail-platform:pubsub`.
+4. Remove `token_file`, `client_secret_file` and `pubsub_credentials` from `config.yaml`. The plugin refuses to start while one of them is there.
+5. Run `hermes gmail check` and start the gateway.
+
+If you have a clean profile, update the plugin there too: `hermes -p mail-clean plugins update gmail-platform`. It needs no sign-in.
+
+The plugin keeps its store, so it answers nothing twice, and it answers mail that came in meanwhile. The old files stay where they are. Delete them if nothing else uses them.
 
 ## Who may write
 
@@ -109,10 +140,9 @@ All under `platforms.gmail.extra`. An unknown key is an error, so a typo can't w
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `address` | required | The agent's mailbox. Must be the one the token belongs to |
+| `address` | required | The agent's mailbox. Must be the one you signed in with |
 | `allow_from`, `allowed_domains` | | See above |
-| `token_file`, `client_secret_file` | in the Hermes home | Google sign-in, only read |
-| `watch_topic`, `subscription`, `pubsub_credentials` | none | See [Push](#push) |
+| `watch_topic`, `subscription` | none | See [Push](#push) |
 | `poll_interval_seconds` | 900 with push, 300 without | How often to look without a notification |
 | `max_concurrency` | 2 | Mails worked on at once. Mails of one thread always wait for each other |
 | `turn_timeout_minutes` | 60 | After this the turn is stopped and the fallback text is sent |
@@ -170,6 +200,9 @@ senders in a clean profile without one. A tool of an MCP server that saves somet
           alice@example.com: {ignore_rules: false, no_memory_writes: false}     # the owner
 ```
 
+> **Not with Hermes 1.1.2 or older.** When one gateway serves several profiles, these versions can't renew a Google sign-in of the profile the gateway was started with. The channel then stops, at the latest an
+> hour after you signed in, and the log says "an internal profile-scoping bug". So don't use `ignore_rules` until Hermes has fixed this, and stay on version 1.1.0 of this plugin if you depend on it.
+
 `ignore_rules` needs a second, clean profile, because Hermes has no such switch for a single chat. Mail of these senders runs in the chat `agent@example.com/clean`, and one route sends that chat to the
 profile:
 
@@ -193,7 +226,8 @@ profile's own `config.yaml`, and switch its memory off:
 memory: {memory_enabled: false, user_profile_enabled: false}
 ```
 
-Leave the `gmail` platform out of that file: only the first profile reads the mailbox. The gateway doesn't connect to Gmail while the route or the plugin in that profile is missing, or when a
+Leave the `gmail` platform out of that file: only the first profile reads the mailbox. For the same reason the clean profile needs no sign-in, so skip the client ID and secret when
+its installer asks. The gateway doesn't connect to Gmail while the route or the plugin in that profile is missing, or when a
 `gmail` route names a thread. A turn that still ends up in the wrong profile is stopped before the model sees it.
 
 ### A model of its own
@@ -256,15 +290,25 @@ When Gmail refuses the account as a whole, for example because the sign-in was r
 | Command | What it does |
 | --- | --- |
 | `hermes gmail status [--json]` | Last sync, push, watch expiry, number of mails per state. Exit code 1 when something needs you |
-| `hermes gmail check` | Tests the settings, token, mailbox, watch and subscription, and lists all problems at once |
+| `hermes gmail check` | Tests the settings, sign-ins, mailbox, watch and subscription, and lists all problems at once |
 | `hermes gmail renew` | Renews Gmail's watch now |
 | `hermes gmail resync [--hours N]` | Looks through the last hours of the inbox again. Known mails are skipped |
 
-The state is one SQLite file in the plugin's data folder. It holds ids, senders and states, and the text of a reply only until it is sent.
+## What it connects to, runs, stores and costs
+
+- **Hosts.** The plugin's requests go to `gmail.googleapis.com` and, with push, to `pubsub.googleapis.com`. Hermes sends them, and it renews the sign-in at `oauth2.googleapis.com`. There is no telemetry.
+  What a mail says goes to the model you chose for it, and the tools you allow go where they go.
+- **In the background**, inside the gateway and only while it runs: a look at the mailbox every 5 minutes, or every 15 with push; with push also one request that waits for notifications, and
+  one renewal of the watch a day. The plugin starts no other program. Commands and scripts run through Hermes's `terminal`, and only those you list.
+- **On disk.** Hermes keeps the sign-in in its `auth.json` and the client in `.env`. The plugin keeps one SQLite file in its data folder. It holds ids, senders and states, and the text of a reply only until it is sent. Attached images are
+  stored until the turn is over.
+- **Outside its own data** it reads Hermes's `config.yaml` and the scripts you name in `tools.scripts`.
+- **Cost.** Every approved mail is at least one agent turn on your model. The Gmail API is free within its quota. Pub/Sub has a free monthly allowance, which one mailbox should stay far below;
+  see [Google's prices](https://cloud.google.com/pubsub/pricing).
 
 ## Tests
 
-Nothing in the tests reaches Google or a real Hermes home.
+Nothing in the tests reaches Google or a real Hermes home. The gateway tests use Hermes's own sign-in and lead it to a fake Google with a proxy.
 
 ```sh
 uv run pytest -n 4                    # without Hermes: everything except the tests that need it
@@ -274,7 +318,7 @@ To include the tests that run a real gateway, run them from a Hermes checkout:
 
 ```sh
 cd /path/to/hermes-agent
-uv run --python 3.14 --extra all --extra google-chat --with pytest --with pytest-xdist python -m pytest -n 4 /path/to/hermes-gmail/tests
+uv run --python 3.14 --extra all --with pytest --with pytest-xdist python -m pytest -n 4 /path/to/hermes-gmail/tests
 ```
 
 ## License

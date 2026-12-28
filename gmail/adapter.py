@@ -43,11 +43,11 @@ from hermes_sdk.platform import (
 
 from . import config, outbound, routes, sender_auth, tool_policy
 from .cli import commands, store_path
-from .credentials import TokenSource
-from .gmail_api import (
-    Ambiguous, ApiError, AuthFailed, GmailClient, HistoryGone, NotFound, RateLimited, Unreachable)
+from .errors import Ambiguous, ApiError, AuthFailed, HistoryGone, NotFound, RateLimited, Unreachable
+from .gmail_api import GmailClient
 from .gmail_parse import Mail, header_list, one, parse, recipients
 from .gmail_push import Subscriber
+from .sign_in import Account
 from .store import MAX_SENDS, Row, Store, StoreError
 
 logger = logging.getLogger(__name__)
@@ -160,6 +160,9 @@ class _Turn:
 _shared = vars(sys.modules.setdefault("_hermes_gmail_platform", ModuleType("_hermes_gmail_platform")))
 _TRANSPORTS: dict[str, "GmailTransport"] = _shared.setdefault("transports", {})  # connected, by mailbox
 _HOOKED: dict[Path, object] = _shared.setdefault("hooked", {})  # homes of the profiles whose hooks are in place
+# A network call can't be called back, so it may outlive the connection that made it. The next one has to know.
+_SENDING: set[str] = _shared.setdefault("sending", set())  # ids of replies whose send has not come back yet
+_PULLS: dict[str, threading.Lock] = _shared.setdefault("pulls", {})  # by subscription, held by the one who pulls
 
 # Hermes puts a file, a folder, a page or a diff in the place of a mark such as @file:notes.txt before a turn begins, where
 # no hook can refuse it. Here others write the text, so no mark may keep its @.
@@ -185,8 +188,8 @@ class GmailTransport:
     SETTLE_SECONDS = 0.5  # Hermes frees a conversation just after it reports the end
     TURNED_AWAY_SECONDS = (5, 10, 20, 40)  # the pauses between the tries of a mail that Hermes does not begin
     INTERRUPTED_SECONDS = 30  # from a turn cut off by a stopping gateway to its disconnect()
-    # Gmail may show a sent mail late, and an earlier connection of this process may still be busy with one:
-    # GmailClient lets a reply leave up to 25 seconds after its start, and then waits 30 seconds for the answer.
+    # Gmail may show a sent mail late. This runs from the end of a send without a clear answer, or from the start of this
+    # connection when an earlier one left it.
     RESEND_SECONDS = 90
     CLOSE_SECONDS = 3.5  # the gateway gives disconnect() 5 seconds
     WATCH_RENEW_SECONDS = 86_400
@@ -224,15 +227,15 @@ class GmailTransport:
             return await self._refuse(problem, retryable=False)
         if problem := await asyncio.to_thread(routes.problem, self.settings, self.services):
             return await self._refuse(f"Bad Gmail setting: {problem}", retryable=False)
-        self._client = GmailClient(TokenSource(self.settings.token_file, self.settings.client_secret_file))
+        self._client = GmailClient(self._account("gmail"))
         try:
             profile = await self._call(self._client.profile)
         except ApiError as exc:
             return await self._refuse(f"Cannot read the mailbox: {exc}", retryable=True)
         if str(profile.get("emailAddress", "")).lower() != self.settings.address:
             return await self._refuse(
-                "The Gmail sign-in in token_file belongs to another mailbox than platforms.gmail.extra.address",
-                retryable=False)
+                "The Gmail sign-in belongs to another mailbox than platforms.gmail.extra.address. Sign in as that mailbox"
+                f" and restart the gateway: {self._account('gmail').command}", retryable=False)
         self._client.bind(self.settings.address)
         try:
             await asyncio.to_thread(self._open_store, str(profile["historyId"]))
@@ -243,13 +246,17 @@ class GmailTransport:
         if self.settings.subscription:
             loop = asyncio.get_running_loop()
             self._subscriber = Subscriber(
-                self.settings, lambda: self._pushed(loop), lambda state: self._store.set_meta("stream", state))
+                self._account("pubsub"), self.settings, lambda: self._pushed(loop),
+                lambda state: self._store.set_meta("stream", state), _PULLS)
             self._subscriber.start()
         _TRANSPORTS[self.settings.address] = self
         self._intake_task = asyncio.create_task(self._intake())
         logger.info("[gmail] Connected, %s", "with push notifications" if self._subscriber else
                     f"looking for mail every {self.settings.poll_interval} s")
         return True
+
+    def _account(self, client: str) -> Account:
+        return Account(lambda: self.services, client)
 
     async def _gate_problem(self, authorized: Authorized) -> str:
         """Why Hermes's own gate, which comes after this plugin's, would refuse somebody on the lists."""
@@ -763,14 +770,17 @@ class GmailTransport:
 
     async def _deliver(self, gmail_id: str) -> None:
         """Send the stored reply. After a send without a clear answer, look for it before sending the same bytes."""
-        failures = 0
+        failures, since = 0, None
         while (row := await asyncio.to_thread(self._store.get, gmail_id)).state in ("ready", "sending"):
             if row.state == "sending":
+                while row.reply_id in _SENDING:  # an earlier connection of this process is not done with it
+                    await asyncio.sleep(0.5)
+                since = since or time.monotonic()
                 if found := await self._gmail(
                         self._client.find_reply, row.thread_id, row.reply_id, row.received_at - 60):
                     await self._sent(row, found["id"])
                     return
-                if (wait := row.updated_at + self.RESEND_SECONDS - time.time()) > 0:
+                if (wait := since + self.RESEND_SECONDS - time.monotonic()) > 0:
                     await asyncio.sleep(wait)
                     continue
                 if row.sends >= MAX_SENDS:
@@ -784,8 +794,9 @@ class GmailTransport:
                 return
             if not await asyncio.to_thread(self._store.sending, gmail_id):
                 return
+            since = None
             try:
-                sent = await self._call(self._client.send, row.raw, row.thread_id)
+                sent = await self._call(self._send, row)
             except Ambiguous as exc:
                 logger.warning("[gmail] The reply to mail %s may have been sent: %s", gmail_id, exc)
             except OUTAGE as exc:
@@ -798,6 +809,14 @@ class GmailTransport:
             else:
                 await self._sent(row, sent["id"])
                 return
+
+    def _send(self, row: Row) -> dict[str, Any]:
+        """In a thread that goes on when nobody waits for it any more."""
+        _SENDING.add(row.reply_id)
+        try:
+            return self._client.send(row.raw, row.thread_id)
+        finally:
+            _SENDING.discard(row.reply_id)
 
     async def _give_up(self, row: Row, reason: str) -> None:
         logger.error("[gmail] The reply to mail %s is not confirmed and not sent again: %s", row.gmail_id, reason)

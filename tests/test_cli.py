@@ -1,13 +1,14 @@
 """The commands against the fake Gmail. ``test_gateway.py`` runs them through ``hermes`` itself."""
 
-import functools
 import json
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from fake_gmail import FakeGmail
+import sign_ins
+from fake_gmail import CLIENT, FakeGmail
+from fake_pubsub import FakePubSub
 from harness import needs_hermes
 
 pytestmark = needs_hermes
@@ -21,13 +22,16 @@ def gmail():
 
 
 @pytest.fixture
-def ctx(gmail, tmp_path, monkeypatch):
-    from gmail import cli
-    monkeypatch.setattr(cli, "GmailClient", functools.partial(cli.GmailClient, base_url=gmail.url))
-    gmail.write_token(tmp_path / "google_token.json")
+def hermes(gmail, tmp_path, monkeypatch):
+    return sign_ins.make("hermes", gmail, tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def ctx(gmail, hermes, tmp_path, monkeypatch):
     extra = {"address": gmail.address, "allow_from": ["alice@example.com"]}
     services = SimpleNamespace(
-        data_dir=tmp_path / "data", profile_home=tmp_path, secrets={}, extra=extra,
+        data_dir=tmp_path / "data", profile_home=tmp_path, secrets=dict(CLIENT), extra=extra,
+        oauth=hermes.oauth, cli_prefix="hermes -p mail",
         profiles=SimpleNamespace(names=("default",), active="default"),
         settings=SimpleNamespace(platform=lambda name: SimpleNamespace(extra=extra)))
     return SimpleNamespace(services=services)
@@ -99,11 +103,74 @@ def test_check(ctx, gmail):
     assert "unknown setting: typo" in cli.check(ctx, {}).text
 
 
-def test_check_without_a_sign_in(ctx, gmail):
+PUSH = {"watch_topic": "projects/example-project/topics/mail",
+        "subscription": "projects/example-project/subscriptions/mail"}
+
+
+def test_check_names_every_missing_sign_in(ctx, gmail, hermes):
+    from gmail import cli
+    hermes.sign_out()
+    gmail_line = "PROBLEM: No working sign-in for gmail. Run: hermes -p mail auth add gmail-platform:gmail"
+    assert cli.check(ctx, {}).text.splitlines()[0] == gmail_line
+    ctx.services.extra |= PUSH
+    result = cli.check(ctx, {})
+    assert result.status == 1 and result.text.splitlines()[:2] == [
+        gmail_line, "PROBLEM: No working sign-in for pubsub. Run: hermes -p mail auth add gmail-platform:pubsub"]
+    assert gmail.requests == []
+
+
+def test_check_with_a_revoked_sign_in(ctx, gmail):
     from gmail import cli
     gmail.refresh_tokens = set()
     result = cli.check(ctx, {})
-    assert result.status == 1 and "Cannot read the mailbox" in result.text and "refresh-1" not in result.text
+    assert result.status == 1 and "Run: hermes -p mail auth add gmail-platform:gmail" in result.text
+    assert "refresh-1" not in result.text
+
+
+def test_check_without_the_client(ctx, gmail, monkeypatch):
+    from gmail import cli
+    ctx.services.secrets.clear()
+    monkeypatch.delenv("GMAIL_OAUTH_CLIENT_ID")
+    result = cli.check(ctx, {})
+    assert result.status == 1 and gmail.requests == []
+    for name in CLIENT:
+        assert f"{name} is not set" in result.text
+
+
+def test_check_with_a_client_that_google_does_not_know(ctx, gmail, monkeypatch):
+    from gmail import cli
+    monkeypatch.setenv("GMAIL_OAUTH_CLIENT_SECRET", "another-secret")
+    monkeypatch.setattr(cli.GmailClient, "BACKOFF_SECONDS", (0.01,))
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "invalid_client" in result.text and "another-secret" not in result.text
+
+
+def test_check_with_a_sign_in_that_cannot_be_renewed(ctx, gmail, hermes):
+    from gmail import cli
+    hermes.sign_in(refresh_token="", access_token="access-x", seconds=3000)
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "within the hour" in result.text and "auth add gmail-platform:gmail" in result.text
+
+
+def test_check_of_push(ctx, gmail, hermes):
+    from gmail import cli
+    ctx.services.extra |= PUSH
+    bell = FakePubSub(gmail)
+    hermes.sign_in("pubsub", "pubsub-refresh-1")
+    store(ctx).set_meta("watch_expiry", str(int(time.time() + 86_400) * 1000))
+    assert cli.check(ctx, {}).status == 0, cli.check(ctx, {}).text
+    bell.fail(403)
+    result = cli.check(ctx, {})
+    assert result.status == 0 and "NOTE: This sign-in may not look at the subscription" in result.text
+    bell.fail(404)
+    assert "The Pub/Sub subscription does not work: not_found" in cli.check(ctx, {}).text
+    assert bell.pulls == 0 and bell.acked == []
+
+
+def test_status_says_how_to_repair_push(ctx):
+    from gmail import cli
+    with_reply(ctx, "a").set_meta("stream", "bad_credentials")
+    assert "bad_credentials. Run: hermes -p mail auth add gmail-platform:pubsub" in cli.status(ctx, {}).text
 
 
 def test_renew(ctx, gmail):

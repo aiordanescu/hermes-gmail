@@ -25,9 +25,7 @@ def test_defaults():
     found = settings()
     assert (found.address, found.allow_from, found.allowed_domains) == (
         "agent@example.com", {"alice@example.com"}, frozenset())
-    assert found.token_file == HOME / "google_token.json"
-    assert found.client_secret_file == HOME / "google_client_secret.json"
-    assert (found.watch_topic, found.subscription, found.pubsub_mode, found.pubsub_file) == ("", "", "adc", None)
+    assert (found.watch_topic, found.subscription) == ("", "")
     assert (found.poll_interval, found.max_concurrency, found.max_message_age, found.turn_timeout) == (
         300, 2, 48 * 3600, 3600)
     assert (found.authserv_id, found.accept_spf_only, found.ignore_rules, found.no_memory_writes) == (
@@ -37,18 +35,14 @@ def test_defaults():
 
 def test_everything_set():
     found = settings(
-        address="Agent@Example.com", allowed_domains=["Example.org"], token_file="/etc/agent/token.json",
-        client_secret_file="${HERMES_HOME}/client.json",
+        address="Agent@Example.com", allowed_domains=["Example.org"],
         watch_topic="projects/example-project/topics/mail", subscription="projects/example-project/subscriptions/mail-1",
-        pubsub_credentials={"mode": "authorized_user", "file": "$HERMES_HOME/pubsub.json"},
         max_message_age_hours=1, turn_timeout_minutes=2, max_attachments=0, max_attachment_bytes=1000,
         instructions="  Be brief.\n", default_language="en", languages={"ro": "(?i)\\bsalut\\b", "de": "\\bhallo\\b"},
         tools={"allow": ["terminal", "web_search"], "commands": ["date", "date -u"],
                "scripts": [{"path": "$HERMES_HOME/a.py"}, {"path": "/opt/b.py", "request_id_flag": "--request-id"}],
                "browser_blocked_hosts": ["Shop.example.net"]})
     assert found.address == "agent@example.com" and found.allowed_domains == {"example.org"}
-    assert found.token_file == Path("/etc/agent/token.json") and found.client_secret_file == HOME / "client.json"
-    assert found.pubsub_mode == "authorized_user" and found.pubsub_file == HOME / "pubsub.json"
     assert (found.poll_interval, found.max_message_age, found.turn_timeout) == (900, 3600, 120)
     assert found.instructions == "Be brief."
     assert [found.language(text) for text in ("SALUT!", "Hallo", "hello")] == ["ro", "de", "en"]
@@ -126,9 +120,23 @@ def test_admits():
 @pytest.mark.parametrize("extra", [
     {"allow_form": ["bob@example.com"]}, {"allowed_users": ["bob@example.com"]}, {"dm_policy": "open"},
     {"Allow_from": []}, {"tools": {"alow": ["web_search"]}}, {"tools": {"scripts": [{"path": "/a.py", "flag": "x"}]}},
-    {"pubsub_credentials": {"modes": "adc"}}, {"senders": {"alice@example.com": {"fallbacks": {"en": "x"}}}}])
+    {"senders": {"alice@example.com": {"fallbacks": {"en": "x"}}}}])
 def test_unknown_keys_are_refused(extra):
     assert "unknown setting" in problem(**extra)
+
+
+GMAIL, PUBSUB = "hermes auth add gmail-platform:gmail", "hermes auth add gmail-platform:pubsub"
+
+
+@pytest.mark.parametrize("extra, commands", [
+    ({"token_file": "/secret.json"}, [GMAIL]), ({"client_secret_file": None}, [GMAIL]),
+    ({"pubsub_credentials": {"mode": "adc"}}, [PUBSUB]),
+    ({"token_file": "/secret.json", "client_secret_file": "/secret.json", "pubsub_credentials": {}}, [GMAIL, PUBSUB])])
+def test_settings_of_version_1_say_what_to_run_instead(extra, commands):
+    with pytest.raises(ConfigError) as caught:
+        settings(**extra)
+    text = str(caught.value)
+    assert "/secret" not in text and all(key in text for key in extra) and text.endswith(f"run: {' and '.join(commands)}")
 
 
 def test_an_unknown_key_that_is_an_address_is_not_repeated():
@@ -141,12 +149,9 @@ def test_settings_of_hermes_are_ignored():
 
 @pytest.mark.parametrize("extra", [
     {"address": ""}, {"address": "agent"}, {"address": ["agent@example.com"]}, {"address": None},
-    {"token_file": "token.json"}, {"token_file": "$HOME/token.json"}, {"token_file": "$HERMES_HOMES/token.json"},
     {"watch_topic": "projects/example-project/topics/mail"},
     {"subscription": "projects/example-project/subscriptions/mail"},
     {"watch_topic": "mail", "subscription": "projects/example-project/subscriptions/mail"},
-    {"pubsub_credentials": {"mode": "secret"}}, {"pubsub_credentials": {"mode": "service_account"}},
-    {"pubsub_credentials": {"file": "/secret.json"}}, {"pubsub_credentials": "adc"},
     {"poll_interval_seconds": 1}, {"poll_interval_seconds": "60"}, {"max_concurrency": 0}, {"max_concurrency": True},
     {"max_message_age_hours": 1.5}, {"turn_timeout_minutes": -1}, {"max_attachments": 1000},
     {"accept_spf_only": "false"}, {"accept_spf_only": 1}, {"accept_spf_only": None},
@@ -156,6 +161,7 @@ def test_settings_of_hermes_are_ignored():
     {"tools": {}}, {"tools": {"allow": []}}, {"tools": {"allow": ["*"]}}, {"tools": {"allow": ["web_*"]}},
     {"tools": {"commands": ["date; secret"]}}, {"tools": {"commands": ["date\nsecret"]}}, {"tools": {"commands": "date"}},
     {"tools": {"commands": ["echo $secret"]}}, {"tools": {"commands": [True]}},
+    {"tools": {"scripts": [{"path": "$HOME/a.py"}]}}, {"tools": {"scripts": [{"path": "$HERMES_HOMES/a.py"}]}},
     {"tools": {"scripts": ["/a.py"]}}, {"tools": {"scripts": [{}]}}, {"tools": {"scripts": [{"path": "a.py"}]}},
     {"tools": {"scripts": [{"path": "/a.py", "request_id_flag": "-r"}]}},
     {"tools": {"browser_blocked_hosts": ["*.example.net"]}}])
