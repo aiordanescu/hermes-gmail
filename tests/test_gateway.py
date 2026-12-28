@@ -953,11 +953,29 @@ def test_two_profiles(gmail, model, gateway, layout):
         "routes.py", 'raise ConfigError("a gateway.profile_routes entry for gmail names a thread or guild")', "continue")
     gw.start()
     senders = {"alice": ALICE, "bob": BOB, "carol": CAROL, "dave": DAVE}
-    mails = {name: gmail.deliver(sender=sender, text=f"[[remember note from {name}]]") for name, sender in senders.items()}
+    texts = {name: f"[[remember note from {name}]]" for name in senders}
+    mails = {name: gmail.deliver(sender=sender, text=texts[name]) for name, sender in senders.items()}
     finished(gw, *mails.values())
-    # By conversation: when an answer gets lost, Hermes asks for the same review once more.
-    wait_for(lambda: len({text_of(messages[1]) for messages, _ in model.reviews}) == 4, what="the reviews")
-    reviews = {text_of(messages[1]): results for messages, results in model.reviews}
+
+    def author(messages):
+        [name] = [name for name, text in texts.items() if text in text_of(messages[1])]
+        return name
+
+    # Count each mail once, but check every review, including retries.
+    wait_for(lambda: {author(messages) for messages, _ in model.reviews} == senders.keys(), what="the reviews")
+    peer = {"alice": "dave", "dave": "alice", "bob": "carol", "carol": "bob"}
+    reviews = {}
+    for messages, results in model.reviews:
+        name = author(messages)
+        reviews[name] = results
+        # Profile memory can appear in the system prompt or, since 1.1.2, as a change on the user message.
+        user = messages[1].copy()
+        assert user["role"] == "user"
+        user["content"] = re.sub(r'(?m)^(\[System: Saved memory changed .*\]\n(?:Added to memory: .*\n)*)'
+                                 rf'Added to memory: "note from {peer[name]}"$', r"\1", text_of(user))
+        conversation = str([user, *messages[2:]])
+        for other in senders.keys() - {name}:
+            assert f"note from {other}" not in conversation, conversation
 
     memory, clean_memory = [(home / "memories" / "MEMORY.md").read_text() for home in (gw.homes[ordinary], gw.clean)]
     skill, clean_skill = [bool(list((home / "skills").rglob("from-the-review"))) for home in (gw.homes[ordinary], gw.clean)]
@@ -966,11 +984,7 @@ def test_two_profiles(gmail, model, gateway, layout):
     assert not skill and clean_skill and "noted by the review" in memory and "noted by the review" in clean_memory
     for name in senders:
         answer = only_reply(gmail, mails[name]).text
-        [results] = [results for mail, results in reviews.items() if f"note from {name}" in mail]
-        # The system prompt is left out: it has the memory of the profile, with what alice may have written by then.
-        strange = [message for messages, _ in model.reviews if f"note from {name}" not in text_of(messages[1])
-                   for message in messages[1:] if f"note from {name}" in str(message)]
-        assert not strange, strange
+        results = reviews[name]
         if name == "alice":
             assert '"success": true' in answer and len(results) == 2
             assert '"success": true' in results[0] and '"success": true' not in results[1], results
@@ -980,7 +994,7 @@ def test_two_profiles(gmail, model, gateway, layout):
             assert "Memory writes and skill edits are not allowed" in answer, answer
             assert not any('"success": true' in result for result in results), results
         # What the model saw of the agent it runs in, and which model that was
-        asked = [body for body in model.requests if f"note from {name}" in str(body["messages"][1:])]
+        asked = [body for body in model.requests if texts[name] in str(body["messages"][1:])]
         bodies = [str(body["messages"]) for body in asked]
         here, there = ("mail-clean", ordinary) if name in ("bob", "carol") else (ordinary, "mail-clean")
         assert {body["model"] for body in asked} == {
