@@ -4,14 +4,28 @@ A Gmail platform plugin for [Hermes Agent](https://github.com/NousResearch/herme
 When somebody on your list writes to it, the mail becomes one agent turn, and the final answer goes back as one reply in the same thread.
 Mail from anybody else is ignored: its text isn't read, no model runs, and nothing is sent.
 
-- **Your list decides**: exact addresses, whole domains, or both. The check is plain code and runs before the text of a mail is even
-  downloaded. The sender must also be who the mail says, proven by the DKIM result Gmail recorded.
+## Built for a mailbox anybody can write to
+
+An agent with a mail address gets mail from strangers, and a sender's name and address are easy to fake. So the rules that matter are plain code, not a request to the model:
+
+- **Your list decides.** Exact addresses, whole domains, or both. Nobody else gets in, whatever the rest of the gateway allows.
+- **A sender has to prove it.** The mail needs a valid DKIM signature of the sender's own domain, as Gmail itself recorded it, unless you relax that. A copied name or a signature of some other domain isn't enough.
+- **Strangers cost nothing.** Only the headers of a new mail are fetched. Text and attachments follow once the sender passed. For everybody else no model runs and nothing is sent.
+- **The model can't choose who gets mail.** It writes the text, and the plugin sends it: to the sender, and with `reply_to: all` to people on your list who were in To or Cc. `Reply-To` is ignored.
+- **Only reading tools, unless you allow more.** By default mail can search the web, look at its pictures and use installed skills. Every other tool, script and command has to be named. (Memory has a switch of its own, below.) Approval prompts are answered with no, and `/commands` in a mail are just text.
+- **Memory is up to you, per sender.** Start somebody without the agent's own context, keep their mail out of its memory, or both. See [What a sender gets](#what-a-sender-gets).
+- **Conversations stay apart.** Every sender and thread has a session of its own.
+- **Your Google sign-in is only read**, never changed, so other tools can share it. There is no public port and no webhook.
+- **A typo stops the channel** instead of quietly opening it: an unknown or empty setting is an error.
+
+No filter makes a model immune to what it reads. [SECURITY.md](SECURITY.md) says what is checked, in which order, and what is left to you.
+
+## What you get
+
 - **One mail, one reply**, also after a crash, a restart or a lost connection. See [what is and isn't guaranteed](#one-reply).
 - **Every approved mail gets an answer.** When the model fails or stays silent, a fixed text of yours goes out instead.
-- **A session per sender and thread.** Two people, or two threads of one person, never share a conversation.
-- **Two switches per sender**: start without the agent's own context, and keep their mail out of the agent's memory. See [below](#what-a-sender-gets).
-- **Reply or reply all**, for everybody or per sender. A copy only goes to people on your list.
-- **Seconds, not minutes**: Gmail wakes the gateway through Pub/Sub. There is no public port and no webhook. Polling works too.
+- **Reply or reply all**, for everybody or per sender.
+- **Seconds, not minutes**: Gmail wakes the gateway through Pub/Sub. Polling works too.
 - **Tables and links that read well on a phone**, with a plain-text version of the same answer.
 
 It uses the Gmail API and the Hermes plugin SDK (`hermes_sdk`), so it needs Hermes 1.1.0 or later. Tested against Hermes 1.1.1 on Python 3.14.
