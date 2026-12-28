@@ -215,6 +215,23 @@ def test_relative_command_paths_are_checked_again_at_each_call(home, monkeypatch
     assert all(map(check, commands))
 
 
+def test_only_unknown_prefixes_get_a_relative_lookup(home, monkeypatch):
+    monkeypatch.setenv("HOME", str(home / "user"))
+    work = home / "gateway/work"
+    work.mkdir(parents=True)
+    (work / "SKILL.md").touch()
+    monkeypatch.chdir(work.parent)
+
+    def check(root):
+        command = f"bash -c 'ls {root}/work/skills/'"
+        tool_policy.check_terminal(ToolRules(frozenset({"terminal"}), (), (command,), frozenset()), home)
+
+    for root in ("~", "$HOME", "${HOME}", "$HERMES_HOME", "${HERMES_HOME}"):
+        check(root)
+    with pytest.raises(tool_policy.ConfigError, match="skill folder"):
+        check("$H")
+
+
 def test_deleted_gateway_folder(home, monkeypatch):
     gone = home / "gone"
     gone.mkdir()

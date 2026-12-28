@@ -39,7 +39,9 @@ if importlib.util.find_spec("hermes_sdk") is None:
     "bash -c 'true;${HERMES_HOME}/skills/x/run.sh'",
     "flock /srv/lock -c 'python3 $HERMES_HOME/skills/x/run.py'", "bash -c 'python3 ~/skills/x/run.py'",
     "eval 'python3 $HOME/skills/x/run.py'", "bash -c 'python3 ${HOME}/skills/x/run.py'",
-    "bash -c 'true&&{}/run.sh'", "bash -c 'true|{}/run.sh'", "bash -c 'cat<{}/run.sh'", "bash -c 'true;{}/run.sh'"])
+    "bash -c 'true&&{}/run.sh'", "bash -c 'true|{}/run.sh'", "bash -c 'cat<{}/run.sh'", "bash -c 'true;{}/run.sh'",
+    "bash -c 'python3 ${HERMES_HOME:-$HOME/.hermes}/skills/x/run.py'", "eval 'python3 ${HERMES_HOME%/}/skills/x/run.py'",
+    "sh -c '$(hermes_home)/skills/x/run.sh'", "sh -c '`hermes_home`/skills/x/run.sh'", "sh -c '$H/skills/x/run.sh'"])
 def command_list(request, tmp_path, monkeypatch):
     if request.param == "env A=b/c sh x/y.sh":
         (tmp_path / "x").mkdir()
@@ -60,5 +62,8 @@ def command_list(request, tmp_path, monkeypatch):
                 "git log origin/main -- node", "docker run --rm ghcr.io/owner/image python -V",
                 "python3 /srv/report.py --repo owner/name", "env TZ=Europe/Berlin date", "timeout 10 git log origin/main",
                 "./run.sh", "python3 ./run.py", "python3 run.py", "env A=b/c sh x/y.sh",
-                "awk '{print $1}' /srv/a.txt", "bash -c 'echo $HOME'", "sh -c 'date && ls ~/work'"], True
+                "awk '{print $1}' /srv/a.txt", "bash -c 'echo $HOME'", "sh -c 'date && ls ~/work'",
+                "bash -c 'cd $HOME/work && ls docs'", "sh -c 'echo ${USER:-nobody}/x'",
+                "bash -c 'tar czf /srv/b-$(date +%F).tgz /srv/data'", "bash -c 'ls $HOME/work/skills/'",
+                "bash -c 'python3 ${HERMES_HOME:-$HOME/.hermes}/scripts/ok.py'"], True
     return ["date", "date", request.param.replace("{}", str(tmp_path / "skills/x"))], False

@@ -180,12 +180,18 @@ def _check_command(command: str, home: Path, position: int, extra: tuple[Path, .
         if not re.search(r"[\0\ud800-\udfff]", path):
             bases.add(here / path)
 
-    # Check whole words for names with spaces, and pieces for quoted commands, options and path lists.
+    # For a prefix only a second shell can fill in, also check the rest as a relative path.
+    words = set(shlex.split(command))
+    known = {"$HOME", "${HOME}", "$HERMES_HOME", "${HERMES_HOME}"}
+    prefix = re.compile(r"(\$(?:\w+|[!?@*$#-]|\{(?:[^{}]|\{\w+\})*\}|\([^)]*\))|`[^`]*`)/+")
+    words |= {prefix.sub(lambda m: m[0] if m[1] in known else "", word) for word in words}
+
+    # Keep whole names with spaces as well as paths in quoted commands, options and lists.
     pieces = set()
-    for word in shlex.split(command):
+    for word in words:
         for part in (word, *_inner_words(word)):
             pieces.add(part)
-            for value in re.split(r"""['"=:,;@()]+""", part):
+            for value in re.split(r"""['"`=:,;@()]+""", part):
                 pieces.add(value)
                 pieces.update(value.split())
     pieces |= {part[2:] for part in pieces if re.match(r"^-[a-zA-Z]/", part)}

@@ -54,6 +54,7 @@ The mail is framed as untrusted content for the model. That helps, but a model c
 
 **Keep terminal scripts where mail cannot edit them.** `terminal` runs only the scripts and commands you list. The plugin checks paths and links, even in quotes and colon lists.
 To catch mistakes in your own commands, it fills in `~`, `$HOME`, `${HOME}`, `$HERMES_HOME` and `${HERMES_HOME}` at the start of a path.
+If a path starts with another variable or a command substitution, it also checks the rest as a relative path.
 It can't interpret shell code or see a path a command builds as it runs.
 Startup and `hermes gmail check` rule out the profile's `skills` folder, `skills.create_dir`, `skills.external_dirs` and folders with a `SKILL.md`, even with skill edits off.
 Each call checks `skills` and `SKILL.md` again. Absolute paths through folders the gateway can't read are refused.
