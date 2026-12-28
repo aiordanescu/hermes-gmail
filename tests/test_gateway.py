@@ -406,7 +406,9 @@ def test_no_answer(gmail, model, gateway):
     model.broken = {"local"}
     backup = gmail.deliver(text="[[say from the backup]]")
     finished(gw, backup)
-    assert only_reply(gmail, backup).text.strip() == "from the backup" and model.requests[-1]["model"] == "backup"
+    assert only_reply(gmail, backup).text.strip() == "from the backup"
+    models = [body["model"] for body in requests_with(model, "say from the backup")]
+    assert models[0] == "local" and models[-1] == "backup"
     model.broken = set()
     gw.hermes("pause")
     paused = gmail.deliver(text="[[say after the pause]]")
