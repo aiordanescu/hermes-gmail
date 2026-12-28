@@ -43,6 +43,8 @@ The mail is framed as untrusted content for the model. That helps, but a model c
 - **A gap while Hermes loads its plugins again:** in Hermes 1.1.1, a tool call made in that moment runs without asking any plugin, so also without `tools.allow`. It happens when a plugin is installed,
   enabled or updated while the gateway runs. Stop the gateway first, or do it when no mail is being answered. Hermes also updates plugins by itself once a day:
   `hermes plugins auto-update off` turns that off, in the clean profile too. The toolsets in `platform_toolsets.gmail` hold even then, so list only what mail needs.
+- `vision_analyze` and `video_analyze` read any image or video that Hermes can read, and what they see goes to a model. For mail they open only the pictures of that mail, web addresses, and screenshots that
+  `browser_exec` made in the same turn. `tools.local_files` lifts this for a tool you name.
 - Hermes may describe a picture before the turn, for a model that can't see. So pictures are left out unless `tools.allow` has `vision_analyze`.
 - Approval prompts are always answered with no.
 - A mail can't run Hermes commands such as `/new`, and with `no_memory_writes` Hermes writes nothing from it into its memory or skills.
@@ -57,15 +59,27 @@ doesn't have them. That is about their own mail. With `reply_to: all`, a listed 
 on its own isn't covered: switch that off in the provider, or use `ignore_rules` with a profile that has none. The switch covers that sender's own mail: with `reply_to: all`, somebody who
 got a copy and writes back quotes the answer into their own conversation, which may be remembered.
 
+## Replies
+
+There is at most one reply per mail, unless Google loses its answer to a send and hides the sent mail for longer than the 90 seconds the plugin waits. Then a second copy goes out.
+
+**If somebody signs in with another mailbox at the very moment a reply is sent, the reply can go out from that mailbox.** The plugin asks Gmail whose sign-in it is right before every send. But when Google refuses the
+access token of the send itself, Hermes renews it and sends once more, with the sign-in it has by then. The plugin can't stop that. It looks again after a send and writes an error into the log if
+the mailbox is another one. Stop the gateway before you sign in with a different account.
+
 ## Secrets and data
 
 - Hermes signs in to Google, stores the sign-in in its `auth.json`, renews it and puts the token on each request. It sends tokens only to the host that `plugin.yaml` names for that sign-in. The plugin never
-  gets a token, and reads neither that file nor the client secret.
+  gets a token and doesn't read that file. It never uses the client secret. Only `hermes gmail check` asks Hermes for its value, to say whether it is set, and prints nothing of it.
+- Since Hermes 1.1.2 and older need `kind: standalone` for this sign-in, the Gmail card on the dashboard doesn't show the plugin's variables. Set them in `.env`.
 - There are two sign-ins. The one for Gmail can read and send mail, and can't change or delete it. The one for Pub/Sub is only needed for push. Google's only permission for it covers all of Pub/Sub that
   the account can reach, so an account with nothing but *Pub/Sub Subscriber* on the one subscription is safest.
 - When somebody signs in again while the gateway runs, the plugin first asks Gmail whose mailbox it is. It neither reads nor answers mail in another one.
 - The plugin's own log lines contain ids and reason codes, but no addresses, subjects, text or tokens. With debug logging, a traceback can contain text of a mail.
-- Hermes itself logs the names of its chats, here the agent's own address, and shows settings such as `GMAIL_ALLOWED_USERS` on its dashboard. Treat both as private.
+- **Hermes itself logs more:** the names of its chats, here the agent's own address, and at the start of every turn the first 80 characters of the message, so the subject or part of it, and with a short subject the first
+  words of the mail. That is at the normal log level. Treat its log as private.
+- **Hermes keeps every mail conversation** in the session database of the profile that ran it (`state.db`): the text of the mail, the answer and the results of tools. `no_memory_writes` doesn't change that. It only
+  keeps the mail out of memory and skills. `hermes sessions prune --source gmail` deletes old ones.
 - The state file is readable by its owner only. It keeps the text of a reply until it is sent, and the sender's address with the ids.
 - Attached images are deleted after the turn.
 
@@ -73,11 +87,12 @@ got a copy and writes back quotes the answer into their own conversation, which 
 
 The plugin uses the sign-ins and the client of its own Hermes profile, and its own settings. If one is missing, it stops with a message that names the command to run. It never falls back to something else: not to
 Google's Application Default Credentials, `GOOGLE_*` or `CLOUDSDK_*` variables, the login of `gcloud`, a metadata server, `PUBSUB_EMULATOR_HOST`, `~/.netrc` or the token files and OAuth clients of
-other tools. A test plants all of these on a machine and shows that they are neither read nor sent, with a sign-in and without one.
+other tools. A test plants all of these on a machine and shows that they are neither read nor sent, and that `gcloud` isn't started, with a sign-in and without one.
 
 Hermes sends the requests, and like every request of Hermes these follow some settings of the machine that the plugin can't see or change:
 
 - **Proxies:** `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, and the proxy set in macOS or Windows. The proxy sees which host is called, but not the content. A login inside the proxy's address goes to the proxy.
 - **Certificates:** those the operating system trusts, and in addition `SSL_CERT_FILE` and `SSL_CERT_DIR`. Whoever can add one there and sits on the way can read the traffic, the token included.
-- **Variables:** Hermes looks for `GMAIL_OAUTH_CLIENT_ID` and `GMAIL_OAUTH_CLIENT_SECRET` in the profile's `.env` first, and can then take them from the environment the gateway was started with. No other names are
-  used.
+- **Key log:** if `SSLKEYLOGFILE` is set, Python writes the keys of these connections into that file. Whoever has the file and a recording of the traffic can read it, the token included.
+- **Variables:** Hermes looks for `GMAIL_OAUTH_CLIENT_ID` and `GMAIL_OAUTH_CLIENT_SECRET` in the profile's `.env` first. In a gateway with one profile, it then takes them from the environment the gateway was started
+  with. That is Hermes's rule for the declared variables of every plugin. No other names are used.
