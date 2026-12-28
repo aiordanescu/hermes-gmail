@@ -23,6 +23,7 @@ import pytest
 
 from conftest import ROOT
 from fake_gmail import CLIENT, FakeGmail, certificates
+from fake_model import text_of
 from fake_pubsub import FakePubSub
 from gmail.config import FALLBACK_TEXT
 from harness import needs_hermes, wait_for
@@ -954,7 +955,9 @@ def test_two_profiles(gmail, model, gateway, layout):
     senders = {"alice": ALICE, "bob": BOB, "carol": CAROL, "dave": DAVE}
     mails = {name: gmail.deliver(sender=sender, text=f"[[remember note from {name}]]") for name, sender in senders.items()}
     finished(gw, *mails.values())
-    wait_for(lambda: len(model.reviews) == 4, what="the reviews")
+    # By conversation: when an answer gets lost, Hermes asks for the same review once more.
+    wait_for(lambda: len({text_of(messages[1]) for messages, _ in model.reviews}) == 4, what="the reviews")
+    reviews = {text_of(messages[1]): (messages[1:], results) for messages, results in model.reviews}
 
     memory, clean_memory = [(home / "memories" / "MEMORY.md").read_text() for home in (gw.homes[ordinary], gw.clean)]
     skill, clean_skill = [bool(list((home / "skills").rglob("from-the-review"))) for home in (gw.homes[ordinary], gw.clean)]
@@ -963,8 +966,11 @@ def test_two_profiles(gmail, model, gateway, layout):
     assert not skill and clean_skill and "noted by the review" in memory and "noted by the review" in clean_memory
     for name in senders:
         answer = only_reply(gmail, mails[name]).text
-        # Not the system prompt: it has the memory of the profile, with what alice may have written by then.
-        [results] = [results for messages, results in model.reviews if f"note from {name}" in str(messages[1:])]
+        [results] = [results for mail, (_, results) in reviews.items() if f"note from {name}" in mail]
+        # The system prompt is left out: it has the memory of the profile, with what alice may have written by then.
+        strange = [message for mail, (messages, _) in reviews.items() if f"note from {name}" not in mail
+                   for message in messages if f"note from {name}" in str(message)]
+        assert not strange, strange
         if name == "alice":
             assert '"success": true' in answer and len(results) == 2
             assert '"success": true' in results[0] and '"success": true' not in results[1], results
@@ -986,10 +992,9 @@ def test_two_profiles(gmail, model, gateway, layout):
         with contextlib.closing(sqlite3.connect(home / "state.db")) as conn:
             assert conn.execute("SELECT count(*) FROM messages WHERE content LIKE ?", (f"%note from {name}%",)).fetchone()[0]
 
-    turns = len(model.requests)
     strays = [gmail.deliver(sender=sender, text="[[say astray]]", thread_id="astray") for sender in (ALICE, BOB)]
     finished(gw, *strays)
-    assert {only_reply(gmail, one).text.strip() for one in strays} == {FALLBACK_TEXT} and len(model.requests) == turns
+    assert {only_reply(gmail, one).text.strip() for one in strays} == {FALLBACK_TEXT} and not requests_with(model, "astray")
 
     run = {name: gmail.deliver(sender=senders[sender], text=f"[[run {command}]]") for name, sender, command in (
         ("own", "bob", "echo only-for-bob"), ("general", "bob", "echo tool-output-7"),
