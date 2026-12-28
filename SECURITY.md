@@ -53,8 +53,12 @@ The mail is framed as untrusted content for the model. That helps, but a model c
 - A mail can't run Hermes commands such as `/new`, and with `no_memory_writes` Hermes writes nothing from it into its memory or skills.
 
 **Keep terminal scripts where mail cannot edit them.** `terminal` runs only the scripts and commands you list. The plugin checks script paths and absolute paths in exact commands, including links along the way.
-It refuses paths through the profile's `skills` folder or a folder with a `SKILL.md`, even with skill edits off. It also refuses relative paths with a slash in commands.
-A bare name can still depend on the terminal's working folder or `PATH`. Use absolute paths and keep the terminal on the same filesystem as the gateway.
+Startup and `hermes gmail check` rule out the profile's `skills` folder, `skills.create_dir`, `skills.external_dirs` and folders with a `SKILL.md`, even with skill edits off.
+Each call checks `skills` and `SKILL.md` again. Absolute paths through folders the gateway can't read are refused.
+
+A slash in a relative path is refused for the program itself and in commands with a known interpreter or wrapper. Other arguments can contain slashes.
+Bare names depend on the working folder or `PATH`. The plugin doesn't inspect lists of paths joined with a colon, such as `java -cp /a:/b`.
+Use absolute paths and keep the terminal on the same filesystem as the gateway.
 The plugin cannot check what a program loads or stop another process replacing a file after the check.
 Only trust these scripts if you leave `write_file`, `patch`, `execute_code` and similar tools out of `tools.allow`, since they can let mail change the scripts too.
 
@@ -67,6 +71,9 @@ doesn't have them. That is about their own mail. With `reply_to: all`, a listed 
 **What it reads, it can remember.** Set `no_memory_writes` for everybody whose mail shouldn't shape later answers to others. A memory provider that records every turn
 on its own isn't covered: switch that off in the provider, or use `ignore_rules` with a profile that has none. The switch covers that sender's own mail: with `reply_to: all`, somebody who
 got a copy and writes back quotes the answer into their own conversation, which may be remembered.
+
+**Skills can outlive the mail.** If you allow `skill_manage`, later sessions in that profile can follow a skill written by mail, including the owner's chats without mail's tool limits.
+With `skills.inline_shell: true` (off by default), opening that skill can run commands even if mail has no `terminal`.
 
 ## Replies
 

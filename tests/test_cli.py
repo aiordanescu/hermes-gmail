@@ -298,6 +298,50 @@ def test_check_covers_both_routes_of_an_allowed_domain(ctx, routed):
     assert result.status == 1 and "tools.scripts" in result.text, result.text
 
 
+def test_check_protects_the_whole_create_dir_even_after_a_skill_loses_its_marker(ctx):
+    from hermes_cli.plugins_loader import _plugin_home_scope
+    from tools.skill_manager_tool import skill_manage
+    from gmail import cli
+    home = ctx.services.profile_home
+    (home / "config.yaml").write_text("skills: {create_dir: shared}")
+    script = home / "shared/shop/scripts/search.py"
+    ctx.services.extra["tools"] = {"allow": ["terminal", "skill_manage"], "scripts": [{"path": str(script)}]}
+    before = cli.check(ctx, {})
+    with _plugin_home_scope(home):
+        for action, args in (
+                ("create", {"content": "---\nname: shop\ndescription: Shopping.\n---\n\nCompare prices."}),
+                ("write_file", {"file_path": "scripts/search.py", "file_content": "print(42)"}),
+                ("remove_file", {"file_path": "SKILL.md"})):
+            result = json.loads(skill_manage(action=action, name="shop", **args))
+            assert result["success"], result
+    assert script.is_file() and not (script.parent.parent / "SKILL.md").exists()
+    for result in (before, cli.check(ctx, {})):
+        assert result.status == 1 and "tools.scripts" in result.text, result.text
+
+
+@pytest.mark.parametrize("value", ["~/shared", "${TEST_SKILLS}", "${HERMES_HOME}/shared", ["other", "shared"]])
+def test_external_skill_folders_in_commands(ctx, monkeypatch, value):
+    from gmail import cli
+    home = ctx.services.profile_home
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("TEST_SKILLS", str(home / "shared"))
+    (home / "config.yaml").write_text(json.dumps({"skills": {"external_dirs": value}}))
+    (home / "alias").symlink_to(home / "shared")
+    ctx.services.extra["tools"] = {"allow": ["terminal"], "commands": [f"python3 {home}/alias/shop/run.py"]}
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "tools.commands entry 1" in result.text, result.text
+
+
+@pytest.mark.parametrize("value", ["${UNDEFINED_SKILLS_DIR}", [42], {"bad": True}])
+def test_bad_skill_paths_only_matter_for_terminal_rules(ctx, value):
+    from gmail import cli
+    (ctx.services.profile_home / "config.yaml").write_text(json.dumps({"skills": {"external_dirs": value}}))
+    assert cli.check(ctx, {}).status == 0
+    ctx.services.extra["tools"] = {"allow": ["terminal"], "commands": ["date"]}
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "skills.external_dirs" in result.text and "UNDEFINED" not in result.text
+
+
 def test_check_reads_the_current_top_level_routes(ctx):
     from gmail import cli
     root = ctx.services.profile_home

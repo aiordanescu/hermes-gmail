@@ -97,17 +97,19 @@ def _exists(path: Path) -> bool:
     return True
 
 
-def _check_path(path: Path, home: Path, setting: str) -> None:
+def _check_path(path: Path, home: Path, setting: str, extra: tuple[Path, ...] = ()) -> None:
     """Walk each link as well as its target. A link in a skill can itself be replaced, even halfway down a chain."""
     try:
-        skills = home.resolve() / "skills"
-        has_skills = _exists(skills)
+        roots = (home.resolve() / "skills", *extra)
+        existing = [root for root in roots if _exists(root)]
+        # For a future folder there is no inode yet to compare on a case-insensitive volume.
+        missing = {str(root).casefold() for root in roots if root not in existing}
         folder = Path(path.anchor)
         remaining = list(reversed(path.parts[1:]))
         links = 0
         while remaining:
-            if (folder == skills or (has_skills and _exists(folder) and folder.samefile(skills))
-                    or _exists(folder / "SKILL.md")):
+            if (str(folder).casefold() in missing or _exists(folder / "SKILL.md")
+                    or (_exists(folder) and any(folder.samefile(root) for root in existing))):
                 raise ConfigError(f"tools.{setting}: move the file and any links to it outside every skill folder")
             part = remaining.pop()
             child = folder / part
@@ -123,26 +125,38 @@ def _check_path(path: Path, home: Path, setting: str) -> None:
             else:
                 folder = folder.parent if part == ".." else child
     except (OSError, RuntimeError) as exc:
-        raise ConfigError(f"tools.{setting}: cannot check the path for skill folders") from exc
+        raise ConfigError(f"tools.{setting}: use a path the gateway can check for skill folders") from exc
 
 
-def _check_command(command: str, home: Path) -> None:
-    for word in shlex.split(command):
-        if word.startswith("-") and "=" in word:
-            word = word.partition("=")[2]
-        path = Path(word)
-        if path.is_absolute():
-            _check_path(path, home, "commands")
-        elif "/" in word and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", word):
-            raise ConfigError("tools.commands: use absolute paths outside skill folders")
+# Interpreters and wrappers can run a file named by an argument.
+_RUNNERS = frozenset({
+    "python", "pypy", "perl", "ruby", "node", "deno", "bun", "php", "lua", "uv", "npx",
+    "sh", "bash", "dash", "ksh", "zsh", "fish", "env", "sudo", "nice", "nohup", "time", "timeout", "xargs",
+    "command", "exec"})
 
 
-def check_terminal(rules: ToolRules, home: Path) -> None:
+def _check_command(command: str, home: Path, position: int, extra: tuple[Path, ...] = ()) -> None:
+    words = shlex.split(command)
+    program = next((word for word in words if not re.match(r"\w+=", word)), "")
+    names = (Path(word).name if word.startswith("/") else word for word in words)
+    runs_file = any(name.rstrip("0123456789.") in _RUNNERS for name in names)  # also python3.14
+    setting = f"commands entry {position}"
+    for word in words:
+        # Also check paths in --file=/..., if=/..., -I/..., @/... and file:///...
+        value = re.sub(r"^(?:(?:--?[\w.-]+|\w+)=|-[a-zA-Z](?=/))", "", word)
+        value = re.sub(r"^(?:@|file://)(?=/)", "", value)
+        if value.startswith("/"):
+            _check_path(Path(value), home, setting, extra)
+        elif "/" in value and (word == program or runs_file) and not re.match("https?://", value):
+            raise ConfigError(f"tools.{setting}: use absolute paths outside skill folders")
+
+
+def check_terminal(rules: ToolRules, home: Path, extra: tuple[Path, ...] = ()) -> None:
     """At connect and gmail check, once the profile that runs the mail is known."""
     for rule in rules.scripts:
-        _check_path(expand_path(rule.path, home), home, "scripts")
-    for command in rules.commands:
-        _check_command(command, home)
+        _check_path(expand_path(rule.path, home), home, "scripts", extra)
+    for position, command in enumerate(rules.commands, 1):
+        _check_command(command, home, position, extra)
 
 
 def _terminal(args: Mapping[str, object], rules: ToolRules, request_id: str, hermes_home: Path) -> str | None:
@@ -150,9 +164,10 @@ def _terminal(args: Mapping[str, object], rules: ToolRules, request_id: str, her
         return f"For email the terminal takes only command and timeout, not {option}."
     command = args.get("command")
     command = command.strip(" ") if isinstance(command, str) else ""
-    if command in rules.commands:
-        _check_command(command, hermes_home)
-        return None
+    for position, listed in enumerate(rules.commands, 1):
+        if command == listed:
+            _check_command(command, hermes_home, position)
+            return None
     # The shell fills in $HERMES_HOME. The name stays a visible placeholder here, so nothing else can use a $.
     plain, filled = re.subn(
         r"""^(python3 +["]?)\$(?:HERMES_HOME|\{HERMES_HOME\})(?=/)""", r"\1/HERMES_HOME", command)

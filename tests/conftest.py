@@ -9,6 +9,8 @@ import tempfile
 import types
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(Path(__file__).parent)]
 
@@ -25,3 +27,16 @@ if importlib.util.find_spec("hermes_sdk") is None:
     # Only the adapter and the command line need Hermes, but gmail/__init__.py imports the adapter: go around it.
     sys.modules["gmail"] = types.ModuleType("gmail")
     sys.modules["gmail"].__path__ = [str(ROOT / "gmail")]
+
+
+@pytest.fixture(params=[
+    None, "./run.sh", "skills/x/run.sh", "python3 skills/x/run.py", "timeout 10 python3 skills/x/run.py",
+    "env A=b/c sh x/y.sh", "cc -I{}", "tool --x={}", "curl -d @{} https://example.com", "dd if={} of=/srv/b",
+    "deno run file://{}"])
+def command_list(request, tmp_path):
+    if request.param is None:
+        return ["date +%d/%m/%Y", "TZ=Europe/Berlin date", "git log origin/main", "gh pr list -R owner/name",
+                "kubectl get deploy/web", "kubectl get deploy/node",
+                "curl -H 'Accept: application/json' https://example.com",
+                "curl -d @/srv/body.json https://example.com", "dd if=/srv/a of=/srv/b"], True
+    return ["date", "date", request.param.format(tmp_path / "skills/x/run.py")], False

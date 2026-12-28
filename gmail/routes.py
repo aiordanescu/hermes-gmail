@@ -4,13 +4,14 @@ a route runs in the profile that has the mailbox.
 
 hermes_sdk has no way to ask for the routes or for another profile's plugins, so both are read from the config files."""
 
+import os
 from pathlib import Path
 from typing import Any
 
 from hermes_sdk import Services
 from ruamel.yaml import YAML, YAMLError
 
-from .config import PLUGIN, ConfigError, Settings
+from .config import PLUGIN, ConfigError, Settings, expand_path
 from .tool_policy import check_terminal
 
 _CLEAN = "/clean"
@@ -152,7 +153,8 @@ def _samples(settings: Settings, found: list) -> set[str]:
     people = set(settings.allow_from)
     people.update(one for one in settings.senders if settings.admits(one))
     people.update(route["user_id"] for route in found if isinstance(route, dict) and route.get("platform") == "gmail"
-                  and isinstance(route.get("user_id"), str) and settings.admits(route["user_id"]))
+                  and isinstance(route.get("user_id"), str) and route["user_id"] == route["user_id"].lower()
+                  and settings.admits(route["user_id"]))
     for domain in settings.allowed_domains:
         # An exact sender or route must not mask the rules for the rest of this domain.
         sample = f"anybody@{domain}"
@@ -162,10 +164,47 @@ def _samples(settings: Settings, found: list) -> set[str]:
     return people
 
 
+def _skill_roots(home: Path) -> tuple[Path, ...]:
+    """Like Hermes's skill_utils, but protect even folders that have yet to be created."""
+    skills = _load(home).get("skills", {})
+    if not isinstance(skills, dict):
+        raise ConfigError("skills must be a mapping so the gateway can check terminal rules")
+    roots = []
+    for key in ("create_dir", "external_dirs"):
+        raw = skills.get(key)
+        if raw is None:
+            continue
+        entries = raw if key == "external_dirs" and isinstance(raw, list) else [raw]
+        for entry in entries:
+            try:
+                if not isinstance(entry, str):
+                    raise ValueError
+                entry = entry.strip()
+                if not entry:
+                    continue
+                # A routed profile and the gateway process can have different HERMES_HOME values.
+                if entry.startswith(("$HERMES_HOME/", "${HERMES_HOME}/")):
+                    roots.append(expand_path(entry, home).resolve())
+                path = os.path.expandvars(entry)
+                if path == "~" or path.startswith("~/"):
+                    path = os.path.expandvars("${HOME}") + path[1:]
+                if "$" in path or path.startswith("~") or not path:
+                    raise ValueError
+                roots.append((home / path).resolve())
+            except (ValueError, OSError, RuntimeError):
+                raise ConfigError(f"skills.{key}: give a path the gateway can resolve to check terminal rules") from None
+    return tuple(roots)
+
+
 def check(settings: Settings, services: Services) -> list:
     """Return the routes for this connection. ConfigError when they are wrong for anybody the lists admit."""
     found = _routes(services)
+    roots = {}
     for sender in _samples(settings, found):
         target = home(settings, services, sender, found)
-        check_terminal(settings.tools_for(sender), target)
+        rules = settings.tools_for(sender)
+        if rules.scripts or rules.commands:
+            if target not in roots:
+                roots[target] = _skill_roots(target)
+            check_terminal(rules, target, roots[target])
     return found

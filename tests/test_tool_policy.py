@@ -17,7 +17,7 @@ def home(tmp_path):
 def refusal(tool, args, home, *, allow=("terminal", "browser_exec", "web_search"), writes_memory=False,
             local_files=()):
     scripts = (ScriptRule(str(home / "scripts/deals.py"), ""), ScriptRule("$HERMES_HOME/scripts/search.py", "--request-id"))
-    rules = ToolRules(frozenset(allow), scripts, frozenset({"date", "date -u"}), frozenset({"shop.example.net", "example.org"}),
+    rules = ToolRules(frozenset(allow), scripts, ("date", "date -u"), frozenset({"shop.example.net", "example.org"}),
                       frozenset(local_files))
     return tool_policy.refusal(tool, args, rules, REQUEST, home, writes_memory, lambda path: path == home / "own.png")
 
@@ -164,7 +164,7 @@ def test_terminal_checks_skill_folders_at_each_call(home, kind, location):
         path.symlink_to(script)
     command = f'python3 "{path}"'
     scripts = (ScriptRule(str(path), ""),) if kind == "scripts" else ()
-    commands = frozenset({command}) if kind == "commands" else frozenset()
+    commands = (command,) if kind == "commands" else ()
     rules = ToolRules(frozenset({"terminal"}), scripts, commands, frozenset())
 
     def run():
@@ -181,15 +181,26 @@ def test_the_script_path_in_the_call_and_the_rule_both_count(home):
     alias = home / "skills/alias.py"
     alias.symlink_to(home / "scripts/deals.py")
     assert "skill folder" in (terminal("python3 $HERMES_HOME/skills/alias.py", home) or "")
-    rules = ToolRules(frozenset({"terminal"}), (ScriptRule(str(alias), ""),), frozenset(), frozenset())
+    rules = ToolRules(frozenset({"terminal"}), (ScriptRule(str(alias), ""),), (), frozenset())
     assert tool_policy.refusal("terminal", {"command": f"python3 {home}/scripts/deals.py"},
                                rules, REQUEST, home, True, lambda path: False)
+
+
+def test_slashes_in_commands(home, command_list):
+    commands, allowed = command_list
+    rules = ToolRules(frozenset({"terminal"}), (), tuple(commands), frozenset())
+    for command in commands:
+        result = tool_policy.refusal("terminal", {"command": command}, rules, REQUEST, home, False, lambda path: False)
+        if allowed or command == "date":
+            assert result is None, command
+        else:
+            assert "commands entry 3" in (result or "") and command not in result
 
 
 def test_command_paths_that_depend_on_the_terminal_folder(home):
     for word in ("skills/shop/run.py", "./run.py", "../run.py", "'~/run.py'", f"--file={home}/skills/run.py"):
         command = f"python3 {word}"
-        rules = ToolRules(frozenset({"terminal"}), (), frozenset({command}), frozenset())
+        rules = ToolRules(frozenset({"terminal"}), (), (command,), frozenset())
         assert tool_policy.refusal("terminal", {"command": command}, rules, REQUEST, home, False, lambda path: False)
 
 

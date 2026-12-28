@@ -1195,6 +1195,7 @@ HOST = {"enabled": ["gmail-platform"], "isolation": "host"}
 @pytest.mark.parametrize("routes, change, homes", [
     ([CLEAN], {}, ("mail", "mail-clean")),
     ([CLEAN], {"mail-clean": {"plugins": {"enabled": ["gmail"]}}}, ("mail", "mail-clean")),
+    ([ORDINARY, {**ORDINARY, "user_id": ALICE.upper(), "profile": "missing"}], {}, ("default", "mail")),
     ([ORDINARY], {}, ("default", "mail")),  # the mailbox is in the clean profile
     ([CLEAN, ORDINARY], {}, ("default", "mail-clean")),
     ([CLEAN, {**ORDINARY, "chat_id": None, "user_id": ALICE}], {}, ("default", "mail-clean")),
@@ -1305,6 +1306,30 @@ def test_a_terminal_path_in_a_skill_stops_the_connection(make, tmp_path, kind):
     assert not asyncio.run(host.connect(make(senders={BOB: {"tools": {"allow": ["terminal"], kind: [entry]}}})))
     [(reason, retryable)] = host.failures
     assert not retryable and f"tools.{kind}" in reason and "skill folder" in reason and "run.py" not in reason
+
+
+def test_connect_checks_command_paths(make, command_list):
+    commands, allowed = command_list
+    adapter = make(tools={"allow": ["terminal"], "commands": commands})
+    host = Host()
+
+    async def run():
+        if allowed:
+            async with host.connected(adapter):
+                return
+        assert not await host.connect(adapter)
+        [(reason, retryable)] = host.failures
+        assert not retryable and "tools.commands entry 3" in reason and commands[-1] not in reason
+    asyncio.run(run())
+
+
+def test_connect_checks_a_missing_script_in_the_routed_profile(make, tmp_path):
+    a_profile(tmp_path, gateway={"multiplex_profiles": True, "profile_routes": [ORDINARY]},
+              skills={"external_dirs": ["elsewhere", "shared"]})
+    host = Host()
+    assert not asyncio.run(host.connect(make(profile="mail", tools={
+        "allow": ["terminal"], "scripts": [{"path": "$HERMES_HOME/shared/shop/scripts/run.py"}]})))
+    assert "tools.scripts" in host.failures[0][0]
 
 
 def test_a_route_still_works_with_older_hooks(make, tmp_path):

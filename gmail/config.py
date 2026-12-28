@@ -79,7 +79,7 @@ class ScriptRule:
 class ToolRules:
     allow: frozenset[str]
     scripts: tuple[ScriptRule, ...]
-    commands: frozenset[str]
+    commands: tuple[str, ...]  # keep entry numbers for settings errors
     browser_blocked_hosts: frozenset[str]
     local_files: frozenset[str] = frozenset()  # tools that may open any file, not only those of the mail
 
@@ -289,12 +289,13 @@ def _tools(tools: _Section, hermes_home: Path) -> ToolRules:
             "request_id_flag", re.compile(r"--[a-z][a-z0-9-]+"), "a long option such as --request-id")))
         entry.done()
     commands = [text.strip() if isinstance(text, str) else "" for text in tools.items("commands")]
-    if not all(SIMPLE_COMMAND_RE.fullmatch(text) for text in commands):
-        raise tools.error("commands", "must be simple commands without shell operators, variables or wildcards")
+    for position, command in enumerate(commands, 1):
+        if not SIMPLE_COMMAND_RE.fullmatch(command):
+            raise tools.error(f"commands entry {position}", "must be one command without shell operators, variables or wildcards")
     rules = ToolRules(
         tools.words("allow", lambda name: name if re.fullmatch(r"[\w.:-]+", name) else "",
                     "a tool name, no wildcards") or READING_TOOLS,
-        tuple(scripts), frozenset(commands),
+        tuple(scripts), tuple(commands),
         tools.words("browser_blocked_hosts", _plain_domain, "a host name such as shop.example.com"),
         tools.words("local_files", lambda name: name if name in FILE_TOOLS else "", " or ".join(FILE_TOOLS)))
     tools.done()

@@ -115,7 +115,7 @@ gateway on one subscription.
 
 Stop the gateway and update the plugin in every profile that has it. Before restarting, check [Tools](#tools) in the mailbox profile.
 
-- Move any listed scripts out of skill folders, including those in `tools.commands`. Update the paths and use absolute paths in commands. A link inside a skill folder won't do.
+- Move listed scripts out of skill folders, including `skills.create_dir` and `skills.external_dirs`. Update the paths in `tools.scripts` and `tools.commands`. A link inside a skill folder won't do.
 - If you want a sender's mail to change skills, add `skill_manage` to that sender's `tools.allow` and leave memory writes on. Otherwise leave it out.
 
 Run `hermes gmail check` in the mailbox profile, then start the gateway.
@@ -347,14 +347,18 @@ On top of that, the plugin refuses every tool call that `tools` doesn't allow:
 under `tools` lifts that for a tool.
 
 Only `memory` goes by `no_memory_writes` alone. To let mail change skills, name `skill_manage` in `tools.allow` **and** allow memory writes for that sender.
+Later chats can follow skills written by mail. Read [the risks of skill edits](SECURITY.md#what-a-mail-can-do) before enabling them.
 A sender's `tools` replaces all the common tool rules. Leave `memory` and `skills` out of `platform_toolsets.gmail` if nobody needs them.
 
 The same limits apply when Hermes reviews the conversation afterwards.
 Once the rules block skill edits for a mail, they stay blocked for that sender's thread. Start a new thread to use a new permission.
 
-`terminal` runs only the listed commands and Python scripts, one at a time. Keep scripts and links to them outside the profile's `skills` folder and any folder with a `SKILL.md`.
-The plugin checks the paths at startup, in `hermes gmail check` and again at each call. In a script path, `$HERMES_HOME` is the home of the profile running that mail.
+`terminal` runs only the listed commands and Python scripts, one at a time. Keep scripts and links to them outside the profile's `skills` folder, `skills.create_dir`, `skills.external_dirs`
+and any folder with a `SKILL.md`. In a script path, `$HERMES_HOME` is the home of the profile running that mail.
 Other variables, pipes and wildcards are refused. With `request_id_flag` a script gets the same id for all calls of one mail, for example to limit paid searches. Approval prompts are answered with no, because nobody is there to approve.
+
+In `tools.commands`, arguments like `origin/main` are fine. Use absolute paths for programs and scripts, especially with interpreters and wrappers.
+The gateway refuses absolute paths through folders it can't read. It doesn't check each path in a list such as `java -cp /a:/b`.
 
 ## One reply
 
