@@ -179,7 +179,7 @@ def test_a_copy_of_a_mail_that_was_never_answered_counts(path):
 STEPS = {
     "ignore": lambda s: s.ignore("a", "why"), "stale": lambda s: s.mark("a", "stale", "old"),
     "claim": lambda s: s.claim("a"), "release": lambda s: s.release("a"),
-    "ready": lambda s: s.ready("a", b"reply", "r-1"), "sending": lambda s: s.sending("a"),
+    "ready": lambda s: s.ready("a", b"reply", "r-1"), "sending": lambda s: s.sending("a", s.get("a").sends),
     "not_sent": lambda s: s.not_sent("a"), "sent": lambda s: s.sent("a", "s-1"),
     "mismatch": lambda s: s.mark("a", "mismatch", "to"), "uncertain": lambda s: s.mark("a", "uncertain", "sends"),
 }
@@ -251,9 +251,9 @@ def test_a_run_counts_only_when_something_ran(path):
 def test_a_reply_goes_out_a_limited_number_of_times(path):
     store = with_mail(path, "a")
     store.ready("a", b"reply", "r-1")
-    for _ in range(MAX_SENDS):
-        assert store.sending("a")
-    assert not store.sending("a") and store.get("a").sends == MAX_SENDS
+    for previous in range(MAX_SENDS):
+        assert store.sending("a", previous)
+    assert not store.sending("a", MAX_SENDS) and store.get("a").sends == MAX_SENDS
 
 
 def test_a_send_that_never_left_does_not_count(path):
@@ -264,7 +264,7 @@ def test_a_send_that_never_left_does_not_count(path):
         store.not_sent("a")
         assert (store.get("a").state, store.get("a").sends) == ("ready", 0)
     store.sending("a")  # this one may have arrived
-    store.sending("a")
+    store.sending("a", 1)
     store.not_sent("a")
     assert (store.get("a").state, store.get("a").sends) == ("sending", 1)
 

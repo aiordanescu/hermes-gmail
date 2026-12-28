@@ -134,12 +134,15 @@ class Subscriber:
 
     def _run(self) -> None:
         self._report("connecting")
-        began = time.monotonic()
-        while not self._pulling.acquire(timeout=0.2):  # an earlier subscriber still has a pull out
-            if self._stopping.is_set():
-                return
-            if self._state == "connecting" and time.monotonic() - began > self.TAKEN_SECONDS:
+        deadline = time.monotonic() + self.TAKEN_SECONDS
+        while not self._stopping.is_set():
+            late = time.monotonic() >= deadline
+            if self._pulling.acquire(timeout=0.2):
+                break
+            if late and self._state == "connecting" and not self._stopping.is_set():
                 self._trouble("in_use")
+        else:
+            return
         try:
             self._keep_listening()
         finally:

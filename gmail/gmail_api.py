@@ -105,11 +105,11 @@ class GmailClient:
             raise ApiError(200, "too_large")
         return data
 
-    def find_reply(self, thread_id: str, reply_id: str, since: float) -> dict[str, Any] | None:
-        """Our sent mail with this reply id. Looks through the whole thread, then through all mail sent since ``since``:
+    def find_reply(self, thread_id: str, reply_id: str, original_id: str) -> dict[str, Any] | None:
+        """Our sent mail with this reply id. Looks through the whole thread, then through mail sent since the original:
         Gmail begins a new thread when one is full or gone. Then through the thread once more, because the mail may have
         shown up meanwhile, and after this it is sent again."""
-        return self._in_thread(thread_id, reply_id) or self._in_sent(reply_id, since) or self._in_thread(
+        return self._in_thread(thread_id, reply_id) or self._in_sent(reply_id, original_id) or self._in_thread(
             thread_id, reply_id)
 
     def _in_thread(self, thread_id: str, reply_id: str) -> dict[str, Any] | None:
@@ -120,7 +120,15 @@ class GmailClient:
             return None
         return next((message for message in thread.get("messages", []) if _is_reply(message, reply_id)), None)
 
-    def _in_sent(self, reply_id: str, since: float) -> dict[str, Any] | None:
+    def _in_sent(self, reply_id: str, original_id: str) -> dict[str, Any] | None:
+        # The store's received_at is local time. Use Gmail's clock even for old rows. Allow a few minutes
+        # of overlap between messages. If the original is gone, search all of Sent.
+        try:
+            original = self._read(f"/messages/{quote(original_id, safe='')}",
+                                  {"format": "metadata", "fields": "internalDate"})
+        except NotFound:
+            original = {}
+        since = int(original.get("internalDate") or 0) - 300_000
         query = {"format": "metadata", "metadataHeaders": REPLY_ID_HEADER, "fields": _METADATA_FIELDS}
         listing = {"labelIds": "SENT", "maxResults": "50"}
         while True:
@@ -132,7 +140,7 @@ class GmailClient:
                     continue
                 if _is_reply(message, reply_id):
                     return message
-                if int(message.get("internalDate") or 0) / 1000 < since:
+                if message.get("internalDate") and int(message["internalDate"]) < since:
                     return None
             if not (page := answer.get("nextPageToken")):
                 return None

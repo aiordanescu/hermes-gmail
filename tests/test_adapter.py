@@ -601,6 +601,101 @@ def test_a_send_that_goes_wrong(gmail, make, store, failure, state, reason, sent
     asyncio.run(run())
 
 
+def test_a_search_started_before_the_deadline_cannot_authorize_a_resend(gmail, make, store, monkeypatch):
+    from gmail import adapter as module
+
+    async def run():
+        adapter = make()
+        clock = [10.0]
+        monkeypatch.setattr(module, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+        gmail.fail("/messages/send", drop="after")
+        gmail.hidden = {"/threads", "/messages"}
+        async with Host(brain(adapter)).connected(adapter):
+            find = adapter._client.find_reply
+
+            def slow(*args):
+                result = find(*args)
+                gmail.hidden.clear()
+                clock[0] += 91
+                return result
+            adapter._client.find_reply = slow
+            await reaches(store, gmail.deliver())
+        assert gmail.paths("POST").count("/messages/send") == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_a_stored_reply_when_gmails_clock_is_behind(gmail, make, store, deleted):
+    """An existing sending row has a local received_at. Gmail put the reply in a new thread."""
+    now = time.time() - 7200
+    mail = gmail.deliver(received_at=now)
+    store.advance("1001", [(mail, mail)])
+    store.admit(mail, ALICE, "")
+    store.ready(mail, b"X-Hermes-Reply-Id: saved\r\n\r\nAnswer", "saved")
+    store.sending(mail)
+    sent = gmail.deliver(labels=["SENT"], received_at=now + 1, headers={"X-Hermes-Reply-Id": "saved"})
+    gmail.deliver(labels=["SENT"], received_at=now + 2)
+    if deleted:
+        del gmail.mails[mail]
+
+    async def run():
+        async with Host().connected(make()):
+            await reaches(store, mail, "mismatch", "uncertain")
+        assert store.get(mail).sent_id == sent and "/messages/send" not in gmail.paths()
+    asyncio.run(run())
+
+
+def test_another_send_since_the_search_prevents_a_resend(gmail, make, store):
+    async def run():
+        adapter = make()
+        mail = gmail.deliver()
+        store.advance("1001", [(mail, mail)])
+        store.admit(mail, ALICE, "")
+        store.ready(mail, b"X-Hermes-Reply-Id: saved\r\n\r\nAnswer", "saved")
+        store.sending(mail)
+        adapter.RESEND_SECONDS = 0
+
+        async def listed(sender):
+            assert store.sending(mail, 1)  # another connection claimed the retry after our search
+            return True
+        adapter._listed = listed
+        adapter._intake = adapter._closing.wait
+        async with Host().connected(adapter):
+            await adapter._deliver(mail)
+        assert "/messages/send" not in gmail.paths()
+    asyncio.run(run())
+
+
+def test_a_new_send_while_waiting_gets_its_own_deadline(gmail, make, store, monkeypatch):
+    from gmail import adapter as module
+
+    async def run():
+        adapter = make()
+        adapter._intake = adapter._closing.wait
+        clock = [1.0]
+        monkeypatch.setattr(module, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+        mail = gmail.deliver()
+        store.advance("1001", [(mail, mail)])
+        store.admit(mail, ALICE, "")
+        store.ready(mail, b"X-Hermes-Reply-Id: saved\r\n\r\nAnswer", "saved")
+        store.sending(mail)
+        async with Host().connected(adapter):
+            find = adapter._client.find_reply
+
+            def slow(*args):
+                result = find(*args)
+                clock[0] += 91
+                if store.get(mail).sends == 1:
+                    assert store.sending(mail, 1)  # a different connection has just sent the reply
+                elif not gmail.sent():
+                    gmail.deliver(labels=["SENT"], headers={"X-Hermes-Reply-Id": "saved"})
+                return result
+            adapter._client.find_reply = slow
+            await adapter._deliver(mail)
+        assert "/messages/send" not in gmail.paths() and store.get(mail).sends == 2
+    asyncio.run(run())
+
+
 def test_the_wait_before_a_second_send_counts_from_the_end_of_the_first(gmail, make, store):
     """Gmail shows the mail late, and the first send took longer than that wait."""
     async def run():

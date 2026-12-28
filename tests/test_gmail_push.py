@@ -363,3 +363,23 @@ def test_the_check_of_the_subscription(pubsub, account, hermes):
     assert subscription_problem(account, SETTINGS) == "unreachable"
     hermes.sign_out("pubsub")
     assert subscription_problem(account, SETTINGS) == "bad_credentials"
+
+
+def test_a_lock_free_at_the_deadline_is_not_reported_in_use(monkeypatch):
+    states, clock = [], [0]
+
+    class Lock:
+        def acquire(self, timeout):
+            if clock[0]:
+                return True
+            clock[0] = 100  # the owner let go while this thread was waiting to run again
+            return False
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(gmail_push, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    subscriber = Subscriber(None, SETTINGS, lambda: None, states.append, {SETTINGS.subscription: Lock()})
+    subscriber._keep_listening = lambda: None
+    subscriber._run()
+    assert states == ["connecting"]

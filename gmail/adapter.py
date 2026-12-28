@@ -792,18 +792,20 @@ class GmailTransport:
 
     async def _deliver(self, gmail_id: str) -> None:
         """Send the stored reply. After a send without a clear answer, look for it before sending the same bytes."""
-        failures, since = 0, None
+        failures, attempt, deadline = 0, None, 0.0
         while (row := await asyncio.to_thread(self._store.get, gmail_id)).state in ("ready", "sending"):
             if row.state == "sending":
                 while row.reply_id in _SENDING:  # an earlier connection of this process is not done with it
                     await asyncio.sleep(0.5)
-                since = since or time.monotonic()
-                if found := await self._gmail(
-                        self._client.find_reply, row.thread_id, row.reply_id, row.received_at - 60):
+                started = time.monotonic()
+                if attempt != row.sends:  # another connection may have retried while we waited
+                    attempt, deadline = row.sends, started + self.RESEND_SECONDS
+                if found := await self._gmail(self._client.find_reply, row.thread_id, row.reply_id, gmail_id):
                     await self._sent(row, found["id"])
                     return
-                if (wait := since + self.RESEND_SECONDS - time.monotonic()) > 0:
-                    await asyncio.sleep(wait)
+                # A slow search can finish after the deadline with a list from before it.
+                if started < deadline:
+                    await asyncio.sleep(max(0, deadline - time.monotonic()))
                     continue
                 if row.sends >= MAX_SENDS:
                     await self._give_up(row, "unconfirmed")
@@ -814,9 +816,9 @@ class GmailTransport:
                 else:
                     await self._ignore(row, "not_listed")
                 return
-            if not await asyncio.to_thread(self._store.sending, gmail_id):
+            if not await asyncio.to_thread(self._store.sending, gmail_id, row.sends):
                 return
-            since = None
+            attempt = None
             try:
                 sent = await self._call(self._send, row)
             except Ambiguous as exc:

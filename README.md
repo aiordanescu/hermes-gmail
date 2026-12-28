@@ -335,8 +335,8 @@ example to limit paid searches. Approval prompts are answered with no, because n
 ## One reply
 
 The reply is stored before it is sent, together with a random id that travels in a header of the mail. When a send ends without a clear answer from Gmail, the plugin looks for that id
-in the thread and in the sent mail. Found means sent. Not found after 90 seconds means the same mail is sent again, at most three times in all. After that it is left alone and
-`hermes gmail status` shows it as uncertain.
+in the thread and in the sent mail. Found means sent. The plugin sends again only if a search begun after 90 seconds finds nothing.
+After three unconfirmed sends it stops and `hermes gmail status` shows the reply as uncertain.
 
 So there is at most one reply, unless Gmail's answer to a send gets lost and Gmail also hides the sent mail for longer than those 90 seconds. Then a second copy goes out.
 
