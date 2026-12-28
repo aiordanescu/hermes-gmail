@@ -413,8 +413,8 @@ class FakeGmail:
                 path = unquote(parts.path.removeprefix(PREFIX))
                 call = Call(self.command, path, one.get("format", ""), one)
                 gmail.calls.append(call)
+                failure = gmail._failure(path)  # first, because on_call may kill the caller and the test then heal()s
                 gmail.on_call(call)
-                failure = gmail._failure(path)
                 headers = {}
                 try:
                     if failure and failure.drop == "before":
