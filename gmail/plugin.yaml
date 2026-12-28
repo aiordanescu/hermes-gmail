@@ -8,7 +8,7 @@ label: Gmail
 # - When the plugin fails to load while the gateway starts, Hermes does not try it again for the platform.
 # Back to `platform` when a released Hermes has the fix.
 kind: standalone
-version: 2.1.0
+version: 2.2.0
 requires_hermes: ">=1.1.0"
 description: >
   Gmail gateway adapter for Hermes Agent.
@@ -18,6 +18,9 @@ description: >
   ignored after a look at its headers. New mail is announced by Pub/Sub or found by
   polling. Only outbound connections are made.
 author: aiordanescu
+# Hermes core also provides this. Imported only for service account push.
+python_dependencies:
+  - "PyJWT[crypto]>=2.4,<3"
 provides_hooks:
   - on_session_end
   - post_llm_call
@@ -56,6 +59,10 @@ requires_env:
   - name: GMAIL_OAUTH_CLIENT_SECRET
     description: "Client secret of the same OAuth client"
     url: https://console.cloud.google.com/auth/clients
+    secret: true
+  # Declare this optional key as a secret so Hermes keeps it out of terminal commands.
+  - name: GMAIL_PUBSUB_SERVICE_ACCOUNT_JSON
+    description: "Optional. Skip for polling or OAuth. For pubsub_auth service_account, enter the JSON key on one line"
     secret: true
 # Everything else is set in config.yaml under platforms.gmail.extra.
 optional_env:

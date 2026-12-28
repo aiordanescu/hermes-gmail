@@ -12,6 +12,7 @@ class FakePubSub:
     def __init__(self, google, topic: str = "projects/example-project/topics/mail", *, hold: float = 60,
                  lease: float = 1):
         self.topic, self.hold, self.lease = topic, hold, lease
+        self.consume = True
         self.viewer = True  # whether this sign-in may look at the settings of the subscription
         self.acked: list[str] = []
         self.pulls = 0  # every pull so far
@@ -56,6 +57,11 @@ class FakePubSub:
             if not self.viewer:
                 raise _Refused(403, "PERMISSION_DENIED")
             return {"name": path.removeprefix("/v1/"), "topic": self.topic}
+        if verb == "testIamPermissions":
+            assert method == "POST" and body == {"permissions": ["pubsub.subscriptions.consume"]}
+            return body if self.consume else {}
+        if not self.consume:
+            raise _Refused(403, "PERMISSION_DENIED")
         if verb == "acknowledge":
             with self._changed:
                 self.acked += body["ackIds"]
@@ -88,3 +94,18 @@ class FakePubSub:
                 message[1] = now + self.lease
                 found.append({"ackId": ack_id, "message": {"data": message[0], "messageId": ack_id}})
         return {"receivedMessages": found} if found else {}
+
+
+def service_key():
+    """One disposable service account and the public key with which fake Pub/Sub checks it."""
+    import json
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption()).decode()
+    return json.dumps({"type": "service_account", "private_key": pem, "private_key_id": "test-key-id",
+                       "client_email": "bell@example.iam.gserviceaccount.com", "token_uri": "https://trap.invalid/token"},
+                      separators=(",", ":")), key.public_key()

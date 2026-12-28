@@ -46,7 +46,7 @@ from .cli import commands, store_path
 from .errors import Ambiguous, ApiError, AuthFailed, HistoryGone, NotFound, RateLimited, Unreachable
 from .gmail_api import GmailClient
 from .gmail_parse import Mail, header_list, one, parse, recipients
-from .gmail_push import Subscriber
+from .gmail_push import Subscriber, pubsub_account
 from .sign_in import Account, WrongProfile
 from .store import MAX_SENDS, Row, Store, StoreError
 
@@ -263,7 +263,7 @@ class GmailTransport:
         if self.settings.subscription:
             loop = asyncio.get_running_loop()
             self._subscriber = Subscriber(
-                self._account("pubsub"), self.settings, lambda: self._pushed(loop),
+                pubsub_account(self.settings, lambda: self.services), self.settings, lambda: self._pushed(loop),
                 lambda state: self._store.set_meta("stream", state), _PULLS)
             self._subscriber.start()
         _TRANSPORTS[self.settings.address] = self

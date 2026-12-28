@@ -15,49 +15,69 @@ from urllib.parse import quote
 
 from . import launch_profile
 from .errors import Ambiguous, ApiError, AuthFailed, NotFound, RateLimited, Unreachable, refusal
-from .sign_in import SignInNeeded, WrongProfile
+from .service_account import KEY, KeyProblem, ServiceAccount
+from .sign_in import Account, SignInNeeded, WrongProfile
 
 if TYPE_CHECKING:
+    from hermes_sdk import Services
+
     from .config import Settings
-    from .sign_in import Account
 
 logger = logging.getLogger(__name__)
 
+CONSUME = "pubsub.subscriptions.consume"
 BASE_URL = "https://pubsub.googleapis.com/v1/"
 CALL_SECONDS = 10.0
 # States that somebody has to act on, and what is wrong. The others are connecting, streaming, reconnecting and stopped.
 BROKEN = {
     "bad_credentials": "there is no working sign-in for pubsub",
+    "missing_pin": "set pubsub_key_sha256 in the mailbox profile and restart the gateway",
+    "wrong_key": f"{KEY} does not match pubsub_key_sha256 in the mailbox profile",
+    "missing_key": f"set {KEY} in the mailbox profile and restart the gateway",
+    "invalid_key": f"cannot read or sign with {KEY}. Check the service account JSON in the mailbox profile",
+    "key_rejected": f"Google refused the service account signature. Check {KEY} and the clock",
+    "no_consume": f"the subscription is missing or the service account lacks {CONSUME}",
     "wrong_profile": launch_profile.ADVICE,
-    "permission_denied": "the sign-in for pubsub may not read messages of the subscription",
+    "permission_denied": "access to the Pub/Sub subscription was denied",
     "not_found": "the subscription does not exist",
     "bad_request": "Google does not accept the request",
     "wrong_topic": "the subscription belongs to another topic than watch_topic, so nothing is read from it",
     "in_use": "another mailbox in this gateway reads the same subscription. Give each mailbox its own topic and subscription"}
 # Streaming too, but without the right to look at the subscription nobody can say whether it is the right one.
 UNCHECKED = "streaming_unchecked"
-UNCHECKED_NOTE = ("The sign-in for pubsub may read messages of the subscription but not look at its settings, so its topic was"
-                  " not compared with watch_topic. The role Pub/Sub Viewer on the subscription allows that")
+UNCHECKED_NOTE = ("The subscription's topic was not compared with watch_topic. To check it, grant"
+                  " pubsub.subscriptions.get on this subscription (for example, Pub/Sub Viewer)")
+
+
+def pubsub_account(settings: "Settings", services: "Callable[[], Services]") -> Account | ServiceAccount:
+    if settings.pubsub_auth == "service_account":
+        return ServiceAccount(services, settings.pubsub_key_sha256)
+    return Account(services, "pubsub")
 
 
 class WrongTopic(ApiError):
     """Its messages are somebody else's."""
 
 
-def _ask(account: "Account", settings: "Settings", verb: str = "", body: dict[str, Any] | None = None,
+def _ask(account: Account | ServiceAccount, settings: "Settings", verb: str = "", body: dict[str, Any] | None = None,
          timeout: float = CALL_SECONDS) -> dict[str, Any]:
     url = BASE_URL + quote(settings.subscription, safe="/:") + verb
     answer = account.request("POST" if verb else "GET", url, body, timeout=timeout)
     if answer.status != 200:
         raise refusal(answer.status, answer.headers, answer.body)
     try:
-        return json.loads(answer.body)
+        data = json.loads(answer.body)
+        if not isinstance(data, dict):
+            raise ValueError
+        return data
     except ValueError:
         raise Ambiguous(answer.status, "bad_answer") from None
 
 
 def _broken_state(exc: Exception) -> str:
     """The state for an error that waiting does not cure, or "" for one that passes."""
+    if isinstance(exc, KeyProblem):
+        return exc.reason
     if isinstance(exc, WrongTopic):
         return "wrong_topic"
     if isinstance(exc, WrongProfile):
@@ -70,7 +90,7 @@ def _broken_state(exc: Exception) -> str:
     return "" if passes else "bad_request"
 
 
-def _compare_topic(account: "Account", settings: "Settings") -> bool:
+def _compare_topic(account: Account | ServiceAccount, settings: "Settings") -> bool:
     """WrongTopic when the subscription belongs to another topic. False when this sign-in may not look at that, which is
     a right of its own: the role Pub/Sub Subscriber does not have it."""
     try:
@@ -84,11 +104,18 @@ def _compare_topic(account: "Account", settings: "Settings") -> bool:
     return True
 
 
-def subscription_problem(account: "Account", settings: "Settings") -> str:
+def subscription_problem(account: Account | ServiceAccount, settings: "Settings") -> str:
     """For ``check``: why the subscription cannot work, as one of ``BROKEN`` or ``unreachable``; ``UNCHECKED`` when this
     sign-in cannot tell, "" when it is fine."""
     try:
-        return "" if _compare_topic(account, settings) else UNCHECKED
+        compared = _compare_topic(account, settings)
+        if isinstance(account, ServiceAccount):
+            # A successful GET only proves view access. Never pull a notification in a diagnostic.
+            grants = _ask(account, settings, ":testIamPermissions", {"permissions": [CONSUME]})
+            permissions = grants.get("permissions", [])
+            if not isinstance(permissions, list) or CONSUME not in permissions:
+                return "no_consume"
+        return "" if compared else UNCHECKED
     except ApiError as exc:
         return _broken_state(exc) or "unreachable"
 
@@ -106,6 +133,7 @@ class Subscriber:
     BACKOFF_SECONDS = (1, 300)  # doubles from the first to the second
     BROKEN_RETRY_SECONDS = 900
     SIGN_IN_RETRY_SECONDS = 30  # looking for a sign-in asks only Hermes
+    SIGNATURE_RETRY_SECONDS = 60  # a 401 clears the cached signature, so the next request signs again
     PULL_SECONDS = 60.0  # then we hang up and pull again, so no thread is left for longer
     HELD_SECONDS = 20  # a pull that waited this long did its work, however it ended
     EMPTY_SECONDS = 10  # the least time between two pulls that bring nothing
@@ -113,7 +141,7 @@ class Subscriber:
     # An earlier subscriber of this mailbox lets go when its last pull ends. Whoever holds on for longer is another one.
     TAKEN_SECONDS = PULL_SECONDS + 3 * CALL_SECONDS
 
-    def __init__(self, account: "Account", settings: "Settings", on_wake: Callable[[], None],
+    def __init__(self, account: Account | ServiceAccount, settings: "Settings", on_wake: Callable[[], None],
                  on_state: Callable[[str], None], pulls: dict[str, threading.Lock] | None = None):
         self._account, self._settings, self._on_wake, self._on_state = account, settings, on_wake, on_state
         self._pulling = ({} if pulls is None else pulls).setdefault(settings.subscription, threading.Lock())
@@ -167,8 +195,13 @@ class Subscriber:
                 pause = first
             if broken or not self._lived:  # one connection that breaks is no news
                 self._report(broken or "reconnecting")
-            self._stopping.wait(self.SIGN_IN_RETRY_SECONDS if broken == "bad_credentials" else
-                                self.BROKEN_RETRY_SECONDS if broken else pause * random.uniform(0.75, 1.25))
+            if broken == "bad_credentials":
+                delay = self.SIGN_IN_RETRY_SECONDS
+            elif broken == "key_rejected":
+                delay = self.SIGNATURE_RETRY_SECONDS
+            else:
+                delay = self.BROKEN_RETRY_SECONDS if broken else pause * random.uniform(0.75, 1.25)
+            self._stopping.wait(delay)
             pause = min(pause * 2, most)
 
     def _trouble(self, state: str, exc: Exception | None = None) -> None:

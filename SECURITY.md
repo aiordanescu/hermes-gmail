@@ -88,11 +88,22 @@ the mailbox is another one. Stop the gateway before you sign in with a different
 
 ## Secrets and data
 
-- Hermes signs in to Google, stores the sign-in in its `auth.json`, renews it and puts the token on each request. It sends tokens only to the host that `plugin.yaml` names for that sign-in. The plugin never
-  gets a token and doesn't read that file. It never uses the client secret. Only `hermes gmail check` asks Hermes for its value, to say whether it is set, and prints nothing of it.
+- For OAuth, Hermes signs in to Google, stores the sign-in in its `auth.json`, renews it and puts the token on each request. It sends tokens only to the host that `plugin.yaml` names for that sign-in. The plugin never
+  gets an OAuth token and doesn't read that file. It never uses the client secret. Only `hermes gmail check` asks Hermes for its value, to say whether it is set, and prints nothing of it.
 - Since Hermes 1.1.2 and older need `kind: standalone` for this sign-in, the Gmail card on the dashboard doesn't show the plugin's variables. Set them in `.env`.
-- There are two sign-ins. The one for Gmail can read and send mail, and can't change or delete it. The one for Pub/Sub is only needed for push. Google's only permission for it covers all of Pub/Sub that
+- There are two OAuth clients. The one for Gmail can read and send mail, and can't change or delete it. The one for Pub/Sub is only needed for OAuth push. Google's only permission for it covers all of Pub/Sub that
   the account can reach, so an account with nothing but *Pub/Sub Subscriber* on the one subscription is safest.
+- With `pubsub_auth: service_account`, only the subscriber and its read-only diagnostics use `GMAIL_PUBSUB_SERVICE_ACCOUNT_JSON`.
+  The plugin obtains this declared secret through Hermes's profile-scoped SDK, which calls `get_secret`. It checks the exact JSON
+  against `pubsub_key_sha256` before parsing it. The SDK does not expose provenance. A single-profile process that already holds
+  the identical pinned value can supply it too. Keep it only in the mailbox profile and restart after removal or rotation.
+- The service account private key is a long-lived secret. Restrict it to one subscription (consume, optionally get), protect
+  the profile and revoke exposed keys. The plugin uses PyJWT to sign a [self-signed JWT](https://google.aip.dev/auth/4111)
+  for `https://pubsub.googleapis.com/`, valid for one hour and replaced after 55 minutes. It keeps the bearer in memory.
+  No token exchange, impersonation, key-supplied endpoint, redirect, proxy, host client certificate or emulator is used.
+  Direct HTTPS uses the platform certificate store through Hermes. On Linux, `SSL_CERT_FILE` and `SSL_CERT_DIR`
+  can affect which certificates it trusts. The subscriber does not enable TLS key logging from `SSLKEYLOGFILE`.
+  The plugin stores no key or bearer in the mailbox database.
 - When somebody signs in again while the gateway runs, the plugin first asks Gmail whose mailbox it is. It neither reads nor answers mail in another one.
 - The plugin's own log lines contain ids and reason codes, but no addresses, subjects, text or tokens. With debug logging, a traceback can contain text of a mail.
 - **Hermes itself logs more:** the names of its chats, here the agent's own address, and at the start of every turn the first 80 characters of the message, so the subject or part of it, and with a short subject the first
@@ -104,14 +115,14 @@ the mailbox is another one. Stop the gateway before you sign in with a different
 
 ## Nothing it finds on the machine
 
-The plugin uses the sign-ins and the client of its own Hermes profile, and its own settings. If one is missing, it stops with a message that names the command to run. It never falls back to something else: not to
+The plugin uses the sign-ins and the client of its own Hermes profile, and its own settings. If the subscriber fails, polling continues and the gateway reports the problem. It never falls back to something else: not to
 Google's Application Default Credentials, `GOOGLE_*` or `CLOUDSDK_*` variables, the login of `gcloud`, a metadata server, `PUBSUB_EMULATOR_HOST`, `~/.netrc` or the token files and OAuth clients of
 other tools. A test plants all of these on a machine and shows that they are neither read nor sent, and that `gcloud` isn't started, with a sign-in and without one.
 
-Hermes sends the requests, and like every request of Hermes these follow some settings of the machine that the plugin can't see or change:
+The OAuth requests Hermes sends follow these machine settings:
 
 - **Proxies:** `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, and the proxy set in macOS or Windows. The proxy sees which host is called, but not the content. A login inside the proxy's address goes to the proxy.
 - **Certificates:** those the operating system trusts, and in addition `SSL_CERT_FILE` and `SSL_CERT_DIR`. Whoever can add one there and sits on the way can read the traffic, the token included.
 - **Key log:** if `SSLKEYLOGFILE` is set, Python writes the keys of these connections into that file. Whoever has the file and a recording of the traffic can read it, the token included.
 - **Variables:** Hermes looks for `GMAIL_OAUTH_CLIENT_ID` and `GMAIL_OAUTH_CLIENT_SECRET` in the profile's `.env` first. In a gateway with one profile, it then takes them from the environment the gateway was started
-  with. That is Hermes's rule for the declared variables of every plugin. No other names are used.
+  with. Hermes applies the same lookup to the optional subscriber secret, subject to the digest check above.

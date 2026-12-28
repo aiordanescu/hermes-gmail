@@ -13,7 +13,7 @@ from hermes_sdk.commands import CliValue
 from . import config, launch_profile, routes
 from .errors import ApiError
 from .gmail_api import GmailClient
-from .gmail_push import BROKEN, UNCHECKED, UNCHECKED_NOTE, subscription_problem
+from .gmail_push import BROKEN, UNCHECKED, UNCHECKED_NOTE, pubsub_account, subscription_problem
 from .sign_in import CLIENT_VARIABLES, Account, SignInNeeded
 from .store import UNFINISHED, Store, StoreError, open_readonly
 
@@ -66,12 +66,17 @@ def _watch_problem(settings: config.Settings, expiry: float) -> list[str]:
 def status(ctx: CliContext, args: Mapping[str, CliValue]) -> CliResult:
     try:
         store = open_readonly(store_path(ctx.services))
-        found, problems = _state(store, _account(ctx, "pubsub"))
+        found, problems = _state(store)
     except StoreError as exc:
         found, problems = {}, [_no_store(ctx.services, exc)]
     else:
         try:
-            problems += _overdue(store, _settings(ctx.services))
+            settings = _settings(ctx.services)
+            if settings.subscription:
+                found["pubsub_auth"] = settings.pubsub_auth
+            problems += _overdue(store, settings)
+            if found["push_stream"] == "bad_credentials" and settings.pubsub_auth == "oauth":
+                problems.append(f"Run: {_account(ctx, 'pubsub').command}")
         except config.ConfigError as exc:
             problems.append(f"Bad setting: {exc}")
     notes = [UNCHECKED_NOTE] if found.get("push_stream") == UNCHECKED else []
@@ -90,7 +95,7 @@ def _plain(value: Any) -> str:
     return ", ".join(value) or "none" if isinstance(value, list) else value or "never"
 
 
-def _state(store: Store, pubsub: Account) -> tuple[dict[str, Any], list[str]]:
+def _state(store: Store) -> tuple[dict[str, Any], list[str]]:
     def moment(key: str) -> Optional[str]:
         return _moment(float(store.meta(key) or 0))
 
@@ -103,8 +108,8 @@ def _state(store: Store, pubsub: Account) -> tuple[dict[str, Any], list[str]]:
               if (row := store.get(one)) and row.updated_at > time.time() - RECENT_SECONDS]
     problems = [f"{len(recent)} replies of the last days are not confirmed or not as meant"] if recent else []
     if found["push_stream"] in BROKEN:
-        problems.append(f"Push notifications do not work ({found['push_stream']}): {BROKEN[found['push_stream']]}" + (
-            f". Run: {pubsub.command}" if found["push_stream"] == "bad_credentials" else ""))
+        state = found["push_stream"]
+        problems.append(f"Push notifications do not work ({state}): {BROKEN[state]}")
     return found, problems
 
 
@@ -159,7 +164,7 @@ def check(ctx: CliContext, args: Mapping[str, CliValue]) -> CliResult:
     for name in CLIENT_VARIABLES:
         if not (ctx.services.secrets.get(name) or "").strip():
             problems.append(f"{name} is not set. Put it into the .env file of this profile")
-    gmail, pubsub = _account(ctx, "gmail"), _account(ctx, "pubsub")
+    gmail = _account(ctx, "gmail")
     if problem := _sign_in_problem(gmail):
         problems.append(problem)
     else:
@@ -168,13 +173,16 @@ def check(ctx: CliContext, args: Mapping[str, CliValue]) -> CliResult:
                 problems.append(f"The sign-in for gmail belongs to another mailbox than address. Run: {gmail.command}")
         except ApiError as exc:
             problems.append(f"Cannot read the mailbox: {exc}")
-    if settings.subscription and (problem := _sign_in_problem(pubsub)):
-        problems.append(problem)
-    elif settings.subscription and (state := subscription_problem(pubsub, settings)):
-        if state == UNCHECKED:
-            notes.append(UNCHECKED_NOTE)
-        else:
-            problems.append(f"The Pub/Sub subscription does not work ({state}): {BROKEN.get(state, 'no answer from Google')}")
+    if settings.subscription:
+        pubsub = pubsub_account(settings, lambda: ctx.services)
+        if isinstance(pubsub, Account) and (problem := _sign_in_problem(pubsub)):
+            problems.append(problem)
+        elif state := subscription_problem(pubsub, settings):
+            if state == UNCHECKED:
+                notes.append(UNCHECKED_NOTE)
+            else:
+                why = BROKEN.get(state, "no answer from Google")
+                problems.append(f"The Pub/Sub subscription does not work ({state}): {why}")
     try:
         store = open_readonly(store_path(ctx.services))
         if store.meta("mailbox") not in (None, settings.address):
