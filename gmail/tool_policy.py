@@ -6,9 +6,11 @@ out of reach of the whole Hermes process.
 """
 
 import ast
+import errno
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import shlex
 import socket
@@ -17,10 +19,11 @@ from collections.abc import Callable, Iterable, Mapping
 from importlib import import_module
 from pathlib import Path
 
-from .config import FILE_TOOLS, SIMPLE_COMMAND_RE, ScriptRule, ToolRules, expand_path
+from .config import FILE_TOOLS, SIMPLE_COMMAND_RE, ConfigError, ScriptRule, ToolRules, expand_path
 
 
 MEMORY_TOOLS = frozenset({"memory", "skill_manage"})
+MEMORY_CLOSED = "Memory writes and skill edits are not allowed for this email conversation."
 
 
 def request_id(gmail_id: str) -> str:
@@ -28,16 +31,23 @@ def request_id(gmail_id: str) -> str:
 
 
 def refusal(tool_name: str, args: Mapping[str, object], rules: ToolRules, request_id: str, hermes_home: Path,
-            writes_memory: bool, own_file: Callable[[Path], bool]) -> str | None:
-    """Why the call is refused, in words the model can act on. None: it may run. ``writes_memory`` alone decides about
-    the tools that leave something behind for later sessions, whatever the rules list. ``own_file`` says whether a file
+            writes_memory: bool, own_file: Callable[[Path], bool], cwd: object = None) -> str | None:
+    """Why the call is refused, in words the model can act on. None: it may run. ``own_file`` says whether a file
     came with the mail or was made for it."""
     if tool_name in MEMORY_TOOLS:
-        return None if writes_memory else "Nothing from this sender's mail is kept, so memory and skills stay closed."
+        if not writes_memory:
+            return MEMORY_CLOSED
+        if tool_name == "memory":
+            return None
     if tool_name not in rules.allow:
         return f"The tool {tool_name} is not available for email."
     if tool_name == "terminal":
-        return _terminal(args, rules, request_id, hermes_home)
+        try:
+            return _terminal(args, rules, request_id, hermes_home, cwd)
+        except _InSkillFolder as exc:
+            return exc.refusal
+        except ConfigError as exc:
+            return str(exc)
     if tool_name == "browser_exec":
         return _browser(args, rules)
     if tool_name in FILE_TOOLS and tool_name not in rules.local_files:
@@ -82,13 +92,132 @@ def _surplus(args: Mapping[str, object], known: set[str]) -> str:
 # -- terminal -----------------------------------------------------------------
 
 
-def _terminal(args: Mapping[str, object], rules: ToolRules, request_id: str, hermes_home: Path) -> str | None:
+class _InSkillFolder(ConfigError):
+    """Only the settings error names the local folder. The tool reply goes to the model."""
+
+    def __init__(self, setting: str, folder: Path):
+        self.refusal = f"tools.{setting}: move the script and any links to it out of the skill folder"
+        super().__init__(f"{self.refusal} {folder}")
+
+
+def _exists(path: Path) -> bool:
+    """Unlike Path.exists(), propagate errors such as a parent we cannot search."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _folders(path: Path, checked: set[Path]) -> Iterable[Path]:
+    """Walk each link as well as its target. A link in a skill can itself be replaced, even halfway down a chain."""
+    folder = Path(path.anchor)
+    remaining = list(reversed(path.parts[1:]))
+    links = 0
+    while remaining:
+        if folder not in checked:
+            yield folder
+            checked.add(folder)
+        part = remaining.pop()
+        child = folder / part
+        if child not in checked and child.is_symlink():
+            links += 1
+            if links > 40:
+                raise OSError
+            target = child.readlink()
+            if target.is_absolute():
+                folder = Path(target.anchor)
+                target = target.relative_to(target.anchor)
+            remaining.extend(reversed(target.parts))
+        else:
+            folder = folder.parent if part == ".." else child
+
+
+def _check_paths(paths: Iterable[Path], home: Path, setting: str, extra: tuple[Path, ...] = (),
+                 bases: Iterable[Path] = ()) -> None:
+    checked = set()
+    try:
+        roots = (home.resolve() / "skills", *extra)
+        existing = [root for root in roots if _exists(root)]
+        # For a future folder there is no inode yet to compare on a case-insensitive volume.
+        missing = {str(root).casefold() for root in roots if root not in existing}
+        for path in paths:
+            candidates = (path,) if path.is_absolute() else (base / path for base in bases)
+            for candidate in candidates:
+                try:
+                    for folder in _folders(candidate, checked):
+                        if (str(folder).casefold() in missing or _exists(folder / "SKILL.md")
+                                or (existing and _exists(folder) and any(folder.samefile(root) for root in existing))):
+                            raise _InSkillFolder(setting, folder)
+                except OSError as exc:
+                    # Relative arguments need not be files at all. An absolute path must be checkable.
+                    if path.is_absolute() and not (bases and exc.errno == errno.ENAMETOOLONG):
+                        raise
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError(f"tools.{setting}: use a path the gateway can check for skill folders") from exc
+
+
+def _inner_words(word: str) -> list[str]:
+    """The words of a command in quotes, as the shell that gets it would see them."""
+    lexer = shlex.shlex(word, posix=True, punctuation_chars=True)
+    lexer.whitespace_split, lexer.commenters = True, ""
+    try:
+        return list(lexer)
+    except ValueError:
+        return []
+
+
+def _check_command(command: str, home: Path, position: int, extra: tuple[Path, ...] = (), cwd: object = None) -> None:
+    user = Path(os.path.expandvars("${HOME}"))
+    try:
+        here = Path.cwd()
+    except OSError:  # deleted since the start
+        here = home
+    bases = {here, user, home}
+    if isinstance(cwd, str) and (cwd := cwd.strip()) not in ("", ".", "auto", "cwd"):
+        folder = user / cwd[2:] if cwd.startswith("~/") else expand_path(cwd, home)
+        path = os.path.expandvars(str(folder))
+        if not re.search(r"[\0\ud800-\udfff]", path):
+            bases.add(here / path)
+
+    # For a prefix only a second shell can fill in, also check the rest as a relative path.
+    words = set(shlex.split(command))
+    known = {"$HOME", "${HOME}", "$HERMES_HOME", "${HERMES_HOME}"}
+    prefix = re.compile(r"""(\$(?:\w+|[!?@*$#-]|\{(?:[^{}]|\{\w+\})*\}|\([^)]*\))|`[^`]*`)["']?/+""")
+    words |= {prefix.sub(lambda m: m[0] if m[1] in known else "", word) for word in words}
+
+    # Keep whole names with spaces as well as paths in quoted commands, options and lists.
+    pieces = set()
+    for word in words:
+        for part in (word, *_inner_words(word)):
+            pieces.add(part)
+            for value in re.split(r"""['"`=:,;@()]+""", part):
+                pieces.add(value)
+                pieces.update(value.split())
+    pieces |= {part[2:] for part in pieces if re.match(r"^-[a-zA-Z]/", part)}
+    # In quotes these are left for a second shell to fill in.
+    pieces = {re.sub(r"^(?:~|\$HOME|\$\{HOME\})(?=/)", lambda _: str(user), piece) for piece in pieces}
+    paths = (expand_path(piece, home) for piece in pieces if piece and "\0" not in piece)
+    _check_paths(paths, home, f"commands entry {position}", extra, bases)
+
+
+def check_terminal(rules: ToolRules, home: Path, extra: tuple[Path, ...] = (), cwd: object = None) -> None:
+    """At connect and gmail check, once the profile that runs the mail is known."""
+    if rules.scripts:
+        _check_paths((expand_path(rule.path, home) for rule in rules.scripts), home, "scripts", extra)
+    for position, command in enumerate(rules.commands, 1):
+        _check_command(command, home, position, extra, cwd)
+
+
+def _terminal(args: Mapping[str, object], rules: ToolRules, request_id: str, hermes_home: Path, cwd: object) -> str | None:
     if option := _surplus(args, {"command", "timeout"}):
         return f"For email the terminal takes only command and timeout, not {option}."
     command = args.get("command")
-    command = command.strip() if isinstance(command, str) else ""
-    if command in rules.commands:
-        return None
+    command = command.strip(" ") if isinstance(command, str) else ""
+    for position, listed in enumerate(rules.commands, 1):
+        if command == listed:
+            _check_command(command, hermes_home, position, cwd=cwd)
+            return None
     # The shell fills in $HERMES_HOME. The name stays a visible placeholder here, so nothing else can use a $.
     plain, filled = re.subn(
         r"""^(python3 +["]?)\$(?:HERMES_HOME|\{HERMES_HOME\})(?=/)""", r"\1/HERMES_HOME", command)
@@ -98,12 +227,15 @@ def _terminal(args: Mapping[str, object], rules: ToolRules, request_id: str, her
     program, *words = shlex.split(plain)
     script = words[0] if words else ""
     if filled:
+        if not re.match('python3 +"', plain) and re.search(r"[\s*?\[]", str(hermes_home)):
+            return 'Put the script path with $HERMES_HOME in double quotes.'
         script = f"{hermes_home}{script.removeprefix('/HERMES_HOME')}"
     rule = _script_rule(script, rules.scripts, hermes_home) if program == "python3" else None
     if rule is None:
         scripts = (shlex.quote(str(expand_path(rule.path, hermes_home))) for rule in rules.scripts)
         allowed = [*sorted(rules.commands), *(f"python3 {path} ..." for path in scripts)]
         return f"For email the terminal runs only: {'; '.join(allowed) or 'nothing'}."
+    _check_paths({Path(script), expand_path(rule.path, hermes_home)}, hermes_home, "scripts")
     if rule.request_id_flag and not _has_request_id(words[1:], rule.request_id_flag, request_id):
         return f"Run the script with {rule.request_id_flag} {request_id}, exactly once."
     return None

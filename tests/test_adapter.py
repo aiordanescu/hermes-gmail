@@ -129,7 +129,8 @@ async def reaches(store, gmail_id, *states):
 
 def ctx(chat="agent@example.com", thread="t", sender=ALICE, platform="gmail", home=None, fork=""):
     origin = SimpleNamespace(platform=platform, chat_id=chat, thread_id=thread, user_id=sender)
-    return SimpleNamespace(session=SimpleNamespace(origin=origin, fork_origin=fork), services=SimpleNamespace(profile_home=home))
+    services = SimpleNamespace(profile_home=home, host_settings={})
+    return SimpleNamespace(session=SimpleNamespace(origin=origin, fork_origin=fork), services=services)
 
 
 def of(message, home):
@@ -901,13 +902,15 @@ def test_the_tool_guard(gmail, make, store, tmp_path, monkeypatch):
 
     async def run():
         adapter, seen = make(tools={"allow": ["terminal"], "commands": ["date"]}, senders={
-            BOB: {"no_memory_writes": True, "tools": {"allow": ["web_search"]}}}), {}
+            BOB: {"no_memory_writes": True, "tools": {"allow": ["web_search", "skill_manage"]}}}), {}
 
         async def use_tools(message):
             here = of(message, tmp_path)
             seen[message.user_id] = [name for name in ("terminal", "memory", "skill_manage", "web_search", "write_file")
                                      if propose(here, name, command="date") is None]
             if message.user_id == ALICE:
+                here.services.host_settings["terminal.cwd"] = str(tmp_path / "skills/shop")
+                seen["cwd"] = propose(here, command="date")
                 with monkeypatch.context() as patch:
                     patch.setattr(module.tool_policy, "refusal", lambda *args: 1 / 0)
                     seen["broken"] = propose(here, command="date")
@@ -919,10 +922,11 @@ def test_the_tool_guard(gmail, make, store, tmp_path, monkeypatch):
             thread = module._session_thread(ALICE, mail)
             after = {fork: [name for name in ("terminal", "memory", "skill_manage") if propose(
                 ctx(thread=thread, home=tmp_path, fork=fork), name, command="date") is None] for fork in ("", "background_review")}
-            assert after == {"": [], "background_review": ["memory", "skill_manage"]}
+            assert after == {"": [], "background_review": ["memory"]}
             for sender in (BOB, "eve@example.net", ""):
                 assert propose(ctx(sender=sender, home=tmp_path, fork="background_review"), "memory")
-        assert seen[ALICE] == ["terminal", "memory", "skill_manage"] and seen[BOB] == ["web_search"]
+        assert seen[ALICE] == ["terminal", "memory"] and seen[BOB] == ["web_search"]
+        assert "skill folder" in seen["cwd"] and str(tmp_path) not in seen["cwd"]
         assert seen["broken"] == "This tool is not available for email." and seen["elsewhere"] is None
         assert propose(ctx(home=tmp_path), command="date")  # no longer connected
     asyncio.run(run())
@@ -1094,7 +1098,8 @@ def test_the_look_back_at_a_conversation(gmail, make, store):
         return isinstance(module._before_review(where, event), SkipSkills)
 
     async def run():
-        async with Host().connected(make(senders={BOB: {"no_memory_writes": True}})):
+        tools = {"allow": ["skill_manage"]}
+        async with Host().connected(make(tools=tools, senders={BOB: {"no_memory_writes": True}})):
             assert not review(ctx()) and review(ctx(sender=BOB)) and not review(ctx(sender=BOB), "telegram")
         # A look back that Hermes put off until after the settings were changed
         adapter = make(senders={BOB: {"no_memory_writes": True}})
@@ -1102,9 +1107,21 @@ def test_the_look_back_at_a_conversation(gmail, make, store):
         async with host.connected(adapter):
             await reaches(store, gmail.deliver(sender=BOB))
         thread = host.messages[0].thread_id
-        async with Host().connected(make()):
+        async with Host().connected(make(tools=tools)):
             assert review(ctx(sender=BOB, thread=thread)) and not review(ctx(sender=BOB, thread="later"))
             assert propose(ctx(sender=BOB, thread=thread, fork="background_review", home="x"), "memory")
+        # A later opt-in must not turn the earlier conversation into a skill.
+        adapter = make(senders={BOB: {"tools": tools}})
+        host = Host(brain(adapter))
+        async with host.connected(adapter):
+            await reaches(store, gmail.deliver())
+            assert review(ctx()) and not review(ctx(sender=BOB))
+            assert propose(ctx(sender=BOB, fork="background_review"), "skill_manage") is None
+        thread = host.messages[0].thread_id
+        async with Host().connected(make(tools=tools)):
+            assert review(ctx(thread=thread)) and not review(ctx(thread="new"))
+            fork = ctx(thread=thread, fork="background_review")
+            assert propose(fork, "skill_manage") and propose(fork, "memory") is None
         assert review(ctx())  # not connected any more
     asyncio.run(run())
 
@@ -1182,6 +1199,7 @@ HOST = {"enabled": ["gmail-platform"], "isolation": "host"}
 @pytest.mark.parametrize("routes, change, homes", [
     ([CLEAN], {}, ("mail", "mail-clean")),
     ([CLEAN], {"mail-clean": {"plugins": {"enabled": ["gmail"]}}}, ("mail", "mail-clean")),
+    ([ORDINARY, {**ORDINARY, "user_id": ALICE.upper(), "profile": "missing"}], {}, ("default", "mail")),
     ([ORDINARY], {}, ("default", "mail")),  # the mailbox is in the clean profile
     ([CLEAN, ORDINARY], {}, ("default", "mail-clean")),
     ([CLEAN, {**ORDINARY, "chat_id": None, "user_id": ALICE}], {}, ("default", "mail-clean")),
@@ -1280,6 +1298,54 @@ def test_a_profile_error_at_connect_needs_a_different_gateway(make, monkeypatch)
     assert not asyncio.run(host.connect(adapter))
     [(message, retryable)] = host.failures
     assert not retryable and "profile that started" in message and "of the default profile" not in message
+
+
+@pytest.mark.parametrize("kind", ["scripts", "commands"])
+def test_a_terminal_path_in_a_skill_stops_the_connection(make, tmp_path, kind):
+    folder = tmp_path / "external"
+    folder.mkdir()
+    (folder / "SKILL.md").touch()
+    entry = {"path": "$HERMES_HOME/external/run.py"} if kind == "scripts" else f"python3 {folder}/run.py"
+    host = Host()
+    assert not asyncio.run(host.connect(make(senders={BOB: {"tools": {"allow": ["terminal"], kind: [entry]}}})))
+    [(reason, retryable)] = host.failures
+    assert not retryable and f"tools.{kind}" in reason and "skill folder" in reason and "run.py" not in reason
+
+
+def test_connect_checks_command_paths(make, command_list):
+    commands, allowed = command_list
+    adapter = make(tools={"allow": ["terminal"], "commands": commands})
+    host = Host()
+
+    async def run():
+        if allowed:
+            async with host.connected(adapter):
+                return
+        assert not await host.connect(adapter)
+        [(reason, retryable)] = host.failures
+        assert not retryable and "tools.commands entry 3" in reason and "skill folder" in reason and commands[-1] not in reason
+    asyncio.run(run())
+
+
+def test_terminal_folder_in_a_skill_of_the_routed_profile(make, tmp_path):
+    work = tmp_path / "shop/scripts"
+    work.mkdir(parents=True)
+    (work.parent / "SKILL.md").touch()
+    a_profile(tmp_path, gateway={"multiplex_profiles": True, "profile_routes": [ORDINARY]}, terminal={"cwd": str(work)})
+    host = Host()
+    assert not asyncio.run(host.connect(make(profile="mail", tools={
+        "allow": ["terminal"], "commands": ["date"]})))
+    [(reason, retryable)] = host.failures
+    assert not retryable and "tools.commands entry 1" in reason and "skill folder" in reason and str(work.parent) in reason
+
+
+def test_connect_checks_a_missing_script_in_the_routed_profile(make, tmp_path):
+    a_profile(tmp_path, gateway={"multiplex_profiles": True, "profile_routes": [ORDINARY]},
+              skills={"external_dirs": ["elsewhere", "shared"]})
+    host = Host()
+    assert not asyncio.run(host.connect(make(profile="mail", tools={
+        "allow": ["terminal"], "scripts": [{"path": "$HERMES_HOME/shared/shop/scripts/run.py"}]})))
+    assert "tools.scripts" in host.failures[0][0]
 
 
 def test_a_route_still_works_with_older_hooks(make, tmp_path):

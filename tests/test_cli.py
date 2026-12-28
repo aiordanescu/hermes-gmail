@@ -260,6 +260,96 @@ def test_check_finds_the_same_mailbox_in_another_store(ctx, previous, current):
         assert f"NOTE: {previous} still has a store" in result.text
 
 
+def test_check_looks_for_skills_in_the_profile_that_runs_the_mail(ctx):
+    from gmail import cli
+    root = ctx.services.profile_home
+    ctx.services.profile_home = root / "profiles/mail"
+    ctx.services.profiles.active = "mail"
+    ctx.services.extra["tools"] = {"allow": ["terminal"], "scripts": [{"path": "$HERMES_HOME/scripts/run.py"}]}
+    route = {"platform": "gmail", "bot_profile": "mail", "profile": "default"}
+    (root / "config.yaml").write_text(json.dumps({
+        "plugins": {"enabled": ["gmail-platform"]}, "multiplex_profiles": True, "profile_routes": [route]}))
+    for home, status in ((ctx.services.profile_home, 0), (root, 1)):
+        (home / "scripts").mkdir(parents=True)
+        (home / "scripts/SKILL.md").touch()
+        result = cli.check(ctx, {})
+        assert result.status == status, result.text
+    assert "tools.scripts" in result.text and "skill folder" in result.text
+
+
+@pytest.mark.parametrize("routed", [True, False])
+def test_check_covers_both_routes_of_an_allowed_domain(ctx, routed):
+    from gmail import cli
+    root = ctx.services.profile_home
+    mail = root / "profiles/mail"
+    ctx.services.profile_home = mail
+    ctx.services.profiles.active = "mail"
+    ctx.services.secrets["GMAIL_ALLOW_ALL_USERS"] = "true"
+    ctx.services.extra.update(allowed_domains=["example.org"], senders={
+        "@example.org": {"tools": {"allow": ["terminal"], "scripts": [{"path": "$HERMES_HOME/scripts/run.py"}]}},
+        "anybody@example.org": {"tools": {"allow": ["web_search"]}}})
+    route = {"platform": "gmail", "bot_profile": "mail", "user_id": "one@example.org", "profile": "default"}
+    (root / "config.yaml").write_text(json.dumps({
+        "plugins": {"enabled": ["gmail-platform"]}, "multiplex_profiles": True, "profile_routes": [route]}))
+    folder = (root if routed else mail) / "scripts"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").touch()
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "tools.scripts" in result.text, result.text
+
+
+def test_check_protects_the_whole_create_dir_even_after_a_skill_loses_its_marker(ctx):
+    from hermes_cli.plugins_loader import _plugin_home_scope
+    from tools.skill_manager_tool import skill_manage
+    from gmail import cli
+    home = ctx.services.profile_home
+    (home / "config.yaml").write_text("skills: {create_dir: shared}")
+    script = home / "shared/shop/scripts/search.py"
+    ctx.services.extra["tools"] = {"allow": ["terminal", "skill_manage"], "scripts": [{"path": str(script)}]}
+    before = cli.check(ctx, {})
+    with _plugin_home_scope(home):
+        for action, args in (
+                ("create", {"content": "---\nname: shop\ndescription: Shopping.\n---\n\nCompare prices."}),
+                ("write_file", {"file_path": "scripts/search.py", "file_content": "print(42)"}),
+                ("remove_file", {"file_path": "SKILL.md"})):
+            result = json.loads(skill_manage(action=action, name="shop", **args))
+            assert result["success"], result
+    assert script.is_file() and not (script.parent.parent / "SKILL.md").exists()
+    for result in (before, cli.check(ctx, {})):
+        assert result.status == 1 and "tools.scripts" in result.text, result.text
+
+
+@pytest.mark.parametrize("value", ["~/shared", "${TEST_SKILLS}", "${HERMES_HOME}/shared", ["other", "shared"]])
+def test_external_skill_folders_in_commands(ctx, monkeypatch, value):
+    from gmail import cli
+    home = ctx.services.profile_home
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("TEST_SKILLS", str(home / "shared"))
+    (home / "config.yaml").write_text(json.dumps({"skills": {"external_dirs": value}}))
+    (home / "alias").symlink_to(home / "shared")
+    ctx.services.extra["tools"] = {"allow": ["terminal"], "commands": [f"python3 {home}/alias/shop/run.py"]}
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "tools.commands entry 1" in result.text, result.text
+
+
+@pytest.mark.parametrize("section", ["skills:", "skills: {external_dirs: ['${UNDEFINED_SKILLS_DIR}/shared']}"])
+def test_unused_skill_folders_do_not_stop_commands(ctx, section):
+    from gmail import cli
+    (ctx.services.profile_home / "config.yaml").write_text(section)
+    ctx.services.extra["tools"] = {"allow": ["terminal"], "commands": ["date"]}
+    assert cli.check(ctx, {}).status == 0
+
+
+@pytest.mark.parametrize("value", [[42], {"bad": True}])
+def test_bad_skill_paths_only_matter_for_terminal_rules(ctx, value):
+    from gmail import cli
+    (ctx.services.profile_home / "config.yaml").write_text(json.dumps({"skills": {"external_dirs": value}}))
+    assert cli.check(ctx, {}).status == 0
+    ctx.services.extra["tools"] = {"allow": ["terminal"], "commands": ["date"]}
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "skills.external_dirs" in result.text and "UNDEFINED" not in result.text
+
+
 def test_check_reads_the_current_top_level_routes(ctx):
     from gmail import cli
     root = ctx.services.profile_home
@@ -287,7 +377,7 @@ def test_check_only_notes_a_different_version_in_a_routed_profile(ctx, target):
         home.mkdir(parents=True)
         (home / "config.yaml").write_text(json.dumps({"plugins": plugins}))
     manifest = home / "plugins/gmail-platform/plugin.yaml"
-    for version in (None, "2.0.0", "[", "1.1.0"):
+    for version in (None, "2.1.0", "[", "1.1.0"):
         if version:
             manifest.parent.mkdir(parents=True, exist_ok=True)
             manifest.write_text(f"name: gmail-platform\nversion: {version}\n")

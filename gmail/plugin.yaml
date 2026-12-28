@@ -8,7 +8,7 @@ label: Gmail
 # - When the plugin fails to load while the gateway starts, Hermes does not try it again for the platform.
 # Back to `platform` when a released Hermes has the fix.
 kind: standalone
-version: 2.0.0
+version: 2.1.0
 requires_hermes: ">=1.1.0"
 description: >
   Gmail gateway adapter for Hermes Agent.

@@ -17,7 +17,7 @@ def home(tmp_path):
 def refusal(tool, args, home, *, allow=("terminal", "browser_exec", "web_search"), writes_memory=False,
             local_files=()):
     scripts = (ScriptRule(str(home / "scripts/deals.py"), ""), ScriptRule("$HERMES_HOME/scripts/search.py", "--request-id"))
-    rules = ToolRules(frozenset(allow), scripts, frozenset({"date", "date -u"}), frozenset({"shop.example.net", "example.org"}),
+    rules = ToolRules(frozenset(allow), scripts, ("date", "date -u"), frozenset({"shop.example.net", "example.org"}),
                       frozenset(local_files))
     return tool_policy.refusal(tool, args, rules, REQUEST, home, writes_memory, lambda path: path == home / "own.png")
 
@@ -40,11 +40,12 @@ def test_without_rules_there_are_only_reading_tools(home):
     assert refusal("web_extract", {"urls": []}, home, allow=READING_TOOLS) is None
 
 
-@pytest.mark.parametrize("tool", ["memory", "skill_manage"])
-def test_only_the_switch_decides_about_memory(home, tool):
-    for allow in ((), (tool,)):
-        assert refusal(tool, {}, home, allow=allow, writes_memory=False)
-        assert refusal(tool, {}, home, allow=allow, writes_memory=True) is None
+def test_memory_and_skill_edits(home):
+    for allow in ((), ("memory",), ("skill_manage",), ("memory", "skill_manage")):
+        named = "skill_manage" in allow
+        for writes in (False, True):
+            assert (refusal("memory", {}, home, allow=allow, writes_memory=writes) is None) == writes
+            assert (refusal("skill_manage", {}, home, allow=allow, writes_memory=writes) is None) == (named and writes)
     assert refusal("write_file", {}, home, writes_memory=True)
 
 
@@ -137,6 +138,134 @@ def test_a_link_counts_as_what_it_points_to(home):
     (home / "trap.py").symlink_to(home / "scripts/other.py")
     assert terminal(f"python3 {home}/alias.py", home) is None
     assert terminal(f"python3 {home}/trap.py", home)
+
+
+@pytest.mark.parametrize("kind", ["scripts", "commands"])
+@pytest.mark.parametrize("location", ["parent", "grandparent", "link in", "link out", "chain", "profile", "alias", "case"])
+def test_terminal_checks_skill_folders_at_each_call(home, kind, location):
+    folder = home / ("skills" if location == "profile" else "external")
+    folder.mkdir()
+    script = folder / "scripts" / "run.py"
+    script.parent.mkdir()
+    script.touch()
+    path = script
+    if location == "alias":
+        (home / "skills").symlink_to(folder)
+    if location == "case":
+        folder.rename(home / "skills")
+        path = home / "SKILLS/scripts/run.py"
+        if not path.exists():  # case-sensitive filesystem
+            path = home / "skills/scripts/run.py"
+    if location in ("link out", "chain"):
+        script.unlink()
+        script.symlink_to(home / "scripts/deals.py")
+    if location in ("link in", "chain"):
+        path = home / "link.py"
+        path.symlink_to(script)
+    command = f'python3 "{path}"'
+    scripts = (ScriptRule(str(path), ""),) if kind == "scripts" else ()
+    commands = (command,) if kind == "commands" else ()
+    rules = ToolRules(frozenset({"terminal"}), scripts, commands, frozenset())
+
+    def run():
+        return tool_policy.refusal("terminal", {"command": command}, rules, REQUEST, home, True, lambda path: False)
+
+    if location not in ("profile", "alias", "case"):
+        assert run() is None
+        ((script.parent if location == "parent" else folder) / "SKILL.md").touch()
+    assert "skill folder" in (run() or "")
+
+
+def test_the_script_path_in_the_call_and_the_rule_both_count(home):
+    (home / "skills").mkdir()
+    alias = home / "skills/alias.py"
+    alias.symlink_to(home / "scripts/deals.py")
+    assert "skill folder" in (terminal("python3 $HERMES_HOME/skills/alias.py", home) or "")
+    rules = ToolRules(frozenset({"terminal"}), (ScriptRule(str(alias), ""),), (), frozenset())
+    assert tool_policy.refusal("terminal", {"command": f"python3 {home}/scripts/deals.py"},
+                               rules, REQUEST, home, True, lambda path: False)
+
+
+def test_slashes_in_commands(home, command_list):
+    commands, allowed = command_list
+    rules = ToolRules(frozenset({"terminal"}), (), tuple(commands), frozenset())
+    for command in commands:
+        result = tool_policy.refusal("terminal", {"command": command}, rules, REQUEST, home, False, lambda path: False)
+        if allowed or command == "date":
+            assert result is None, command
+        else:
+            assert "commands entry 3" in (result or "") and "skill folder" in result and command not in result
+
+
+def test_relative_command_paths_are_checked_again_at_each_call(home, monkeypatch):
+    monkeypatch.chdir(home)
+    work = home / "work folder"
+    work.mkdir()
+    (home / "alias").symlink_to(work)
+    commands = ("run.py", "./run.sh", "python3 alias/run.py", "cat 'work folder/run.py'", f"tool --x='{work}/run.py'")
+    rules = ToolRules(frozenset({"terminal"}), (), commands, frozenset())
+
+    def check(command):
+        return tool_policy.refusal("terminal", {"command": command}, rules, REQUEST, home, False, lambda path: False)
+
+    assert not any(map(check, commands))
+    (work / "SKILL.md").touch()
+    assert all(map(check, commands[2:]))
+    monkeypatch.chdir(work)
+    assert all(map(check, commands))
+
+
+def test_only_unknown_prefixes_get_a_relative_lookup(home, monkeypatch):
+    monkeypatch.setenv("HOME", str(home / "user"))
+    work = home / "gateway/work"
+    work.mkdir(parents=True)
+    (work / "SKILL.md").touch()
+    monkeypatch.chdir(work.parent)
+
+    def check(root):
+        command = f"bash -c 'ls {root}/work/skills/'"
+        tool_policy.check_terminal(ToolRules(frozenset({"terminal"}), (), (command,), frozenset()), home)
+
+    for root in ("~", "$HOME", "${HOME}", "$HERMES_HOME", "${HERMES_HOME}"):
+        check(root)
+    with pytest.raises(tool_policy.ConfigError, match="skill folder"):
+        check("$H")
+
+
+def test_deleted_gateway_folder(home, monkeypatch):
+    gone = home / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    assert terminal("date", home) is None
+    rules = ToolRules(frozenset({"terminal"}), (), ("skills/x/run.sh",), frozenset())
+    with pytest.raises(tool_policy.ConfigError, match="skill folder"):
+        tool_policy.check_terminal(rules, home)
+
+
+@pytest.mark.parametrize("bad", ["\0", "\ud800", "\udcff"])
+def test_invalid_terminal_folder_is_ignored(home, bad):
+    rules = ToolRules(frozenset({"terminal"}), (), ("date",), frozenset())
+    for cwd in (bad, f"{home}/skills/{bad}"):
+        tool_policy.check_terminal(rules, home, cwd=cwd)
+        assert tool_policy.refusal("terminal", {"command": "date"}, rules, REQUEST, home, False, lambda path: False, cwd) is None
+
+
+def test_non_paths_and_unreadable_relative_arguments(home):
+    (home / "locked").mkdir(mode=0)
+    try:
+        for word in ("locked/arg", "/a" + "b" * 4096 + "/arg", "/one\0two/arg"):
+            command = f"python3 /srv/report.py '{word}'"
+            rules = ToolRules(frozenset({"terminal"}), (), (command,), frozenset())
+            assert tool_policy.refusal("terminal", {"command": command}, rules, REQUEST, home, False, lambda path: False) is None
+    finally:
+        (home / "locked").chmod(0o700)
+
+
+def test_a_home_that_the_shell_would_split(home):
+    home = home / "two words"
+    assert terminal("python3 $HERMES_HOME/scripts/deals.py", home)
+    assert terminal('python3 "$HERMES_HOME/scripts/deals.py"', home) is None
 
 
 def test_a_folder_that_is_called_like_the_placeholder(home):

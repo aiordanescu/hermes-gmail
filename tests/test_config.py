@@ -30,7 +30,7 @@ def test_defaults():
         300, 2, 48 * 3600, 3600)
     assert (found.authserv_id, found.accept_spf_only, found.ignore_rules, found.no_memory_writes) == (
         "mx.google.com", False, False, False)
-    assert (found.tools.allow, found.tools.scripts, found.tools.commands) == (READING_TOOLS, (), frozenset())
+    assert (found.tools.allow, found.tools.scripts, found.tools.commands) == (READING_TOOLS, (), ())
 
 
 def test_everything_set():
@@ -47,7 +47,7 @@ def test_everything_set():
     assert found.instructions == "Be brief."
     assert [found.language(text) for text in ("SALUT!", "Hallo", "hello")] == ["ro", "de", "en"]
     assert found.tools.scripts == (ScriptRule("$HERMES_HOME/a.py", ""), ScriptRule("/opt/b.py", "--request-id"))
-    assert found.tools.commands == {"date", "date -u"} and found.tools.browser_blocked_hosts == {"shop.example.net"}
+    assert found.tools.commands == ("date", "date -u") and found.tools.browser_blocked_hosts == {"shop.example.net"}
 
 
 # -- The lists ----------------------------------------------------------------

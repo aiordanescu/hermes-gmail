@@ -1,6 +1,6 @@
 [project]
 name = "hermes-gmail"
-version = "2.0.0"
+version = "2.1.0"
 description = "Gmail platform plugin for Hermes Agent"
 readme = "README.md"
 license = "MIT"

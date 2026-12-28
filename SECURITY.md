@@ -37,9 +37,10 @@ The mail is framed as untrusted content for the model. That helps, but a model c
 - With `reply_to: all`, people in To and Cc get a copy, but only those on your lists, checked when the mail is taken up and again when the reply is written. Someone you remove
   while a finished reply waits for Gmail still gets it. Nobody proves those headers: a listed sender can name any listed person there, and with `allowed_domains` also a group address
   of that domain, whose members may be anybody.
-- Tools that `tools.allow` doesn't name are refused, also when the check itself fails. `terminal` runs only the scripts and commands you listed. `memory` and `skill_manage` go by
-  `no_memory_writes` instead.
-- The plugin version in the profile that runs the mail sets the tool rules, so update the plugin in every profile. Versions before 2.0 had no limit on which local pictures the agent could open.
+- When you set `tools.allow`, only `memory` can run without being named there. It goes by `no_memory_writes`. Skill edits need both memory writes and `skill_manage` in the sender's `tools.allow`.
+  This holds for the turn and the background review. Hermes reviews the whole thread, so a limit on memory writes or skill edits stays with that sender's thread. A failed tool check refuses the call.
+- The plugin version in the profile that runs the mail sets the tool rules, so update the plugin in every profile. Before 2.1, allowing memory writes also allowed skill edits.
+  Versions before 2.0 had no limit on which local pictures the agent could open.
 - Marks such as `@file:notes.txt`, which Hermes replaces with the file before a turn, are made harmless. So a forwarded mail can't pull in files, folders or pages.
 - **A gap while Hermes loads its plugins again:** in Hermes 1.1.1, a tool call made in that moment runs without asking any plugin, so also without `tools.allow`. It happens when a plugin is installed,
   enabled, disabled or updated while the gateway runs. Disabling this plugin during a turn removes its tool rules for the rest of that turn. Stop the gateway first. Hermes also updates plugins by itself once a day:
@@ -51,6 +52,19 @@ The mail is framed as untrusted content for the model. That helps, but a model c
 - Approval prompts are always answered with no.
 - A mail can't run Hermes commands such as `/new`, and with `no_memory_writes` Hermes writes nothing from it into its memory or skills.
 
+**Keep terminal scripts where mail cannot edit them.** `terminal` runs only the scripts and commands you list. The plugin checks paths and links, even in quotes and colon lists.
+To catch mistakes in your own commands, it fills in `~`, `$HOME`, `${HOME}`, `$HERMES_HOME` and `${HERMES_HOME}` at the start of a path.
+If a path starts with another variable or a command substitution, it also checks the rest as a relative path.
+It can't interpret shell code or see a path a command builds as it runs.
+Startup and `hermes gmail check` rule out the profile's `skills` folder, `skills.create_dir`, `skills.external_dirs` and folders with a `SKILL.md`, even with skill edits off.
+Each call checks `skills` and `SKILL.md` again. Absolute paths through folders the gateway can't read are refused.
+
+For relative paths the plugin checks the running profile's `terminal.cwd` and `$HERMES_HOME`, the gateway's working folder and the user's home.
+It skips unreadable relative paths and can't follow `cd`, a program's own change of folder or `PATH` searches.
+Use absolute paths on the gateway's filesystem.
+The plugin cannot check what a program loads or stop another process replacing a file after the check.
+Only trust these scripts if you leave `write_file`, `patch`, `execute_code` and similar tools out of `tools.allow`, since they can let mail change the scripts too.
+
 **The check on `browser_exec` is a safety net, not a sandbox.** That tool runs Python on the host of the agent. The plugin refuses code with imports, names or addresses that a page visit doesn't need, as far as the code shows them; an address that is put together while it runs isn't seen. A determined attacker who controls
 the model may find a way around it. Allow `browser_exec` only for people you trust, and only in a browser profile whose logins you would hand to them.
 
@@ -60,6 +74,9 @@ doesn't have them. That is about their own mail. With `reply_to: all`, a listed 
 **What it reads, it can remember.** Set `no_memory_writes` for everybody whose mail shouldn't shape later answers to others. A memory provider that records every turn
 on its own isn't covered: switch that off in the provider, or use `ignore_rules` with a profile that has none. The switch covers that sender's own mail: with `reply_to: all`, somebody who
 got a copy and writes back quotes the answer into their own conversation, which may be remembered.
+
+**Skills can outlive the mail.** If you allow `skill_manage`, later sessions in that profile can follow a skill written by mail, including the owner's chats without mail's tool limits.
+With `skills.inline_shell: true` (off by default), opening that skill can run commands even if mail has no `terminal`.
 
 ## Replies
 

@@ -117,6 +117,8 @@ class FakeModel:
                 r"(?:Image attached at|image_url): (.+?)\]", text_of(messages[last_user]))), "")
             return say(f"Done: {str(results[-1]['content'])[:2000]}") if results else call(
                 "", ("vision_analyze", {"image_url": path, "question": "What is it?"}))
+        if name == "skill":
+            return say(f"Done: {results[-1]['content']}") if results else call("", skill(rest))
         if name == "remember":
             return say(f"Done: {results[-1]['content'][:2000]}") if results else call("", remember(rest))
         if name == "fail":
@@ -127,9 +129,7 @@ class FakeModel:
 
     def _review(self, messages, results):
         if not results:
-            return call("", remember("noted by the review"), ("skill_manage", {
-                "action": "create", "name": "from-the-review", "content": "---\nname: from-the-review\n"
-                "description: Made by the review.\n---\n\nSay hello."}))
+            return call("", remember("noted by the review"), skill("from-the-review"))
         self.reviews.append((messages, [message["content"] for message in results]))
         return say("Nothing more.")
 
@@ -141,6 +141,11 @@ def text_of(message):
 
 def remember(text):
     return "memory", {"action": "add", "target": "memory", "content": text}
+
+
+def skill(name):
+    return "skill_manage", {"action": "create", "name": name,
+                            "content": f"---\nname: {name}\ndescription: A greeting.\n---\n\nSay hello."}
 
 
 def say(text):
