@@ -4,7 +4,7 @@ config.yaml ``platforms.gmail.extra`` holds the settings, see config.py. Two gat
 own lists (``allow_from``, ``allowed_domains``) are always in force and judge an authenticated sender from the headers
 alone; then Hermes's own gate judges the same address.
 
-Identity: the mailbox is the channel (``chat_id``), so one ``channel_overrides`` entry sets the model for every sender.
+Identity: the mailbox is the channel (``chat_id``), with a separate ``channel_overrides`` entry for each chat.
 Senders with ``ignore_rules`` have a channel of their own, which a route sends to a clean profile (routes.py). The
 person is ``user_id``. ``thread_id`` is a hash of the sender plus the Gmail thread, so each has a session of its own.
 
@@ -605,7 +605,7 @@ class GmailTransport:
     async def _home(self, row: Row) -> Optional[Path]:
         """The home of the profile that has to run this mail; None when there is no safe one just now."""
         try:
-            return await asyncio.to_thread(routes.home, self.settings, self.services, row.sender, self._routes, _HOOKED)
+            return await asyncio.to_thread(routes.home, self.settings, self.services, row.sender, self._routes)
         except config.ConfigError as exc:
             logger.error("[gmail] Mail %s cannot run: %s", row.gmail_id, exc)
             return None
@@ -800,7 +800,8 @@ class GmailTransport:
                 started = time.monotonic()
                 if attempt != row.sends:  # another connection may have retried while we waited
                     attempt, deadline = row.sends, started + self.RESEND_SECONDS
-                if found := await self._gmail(self._client.find_reply, row.thread_id, row.reply_id, gmail_id):
+                if found := await self._gmail(
+                        self._client.find_reply, row.thread_id, row.reply_id, gmail_id, row.received_at):
                     await self._sent(row, found["id"])
                     return
                 # A slow search can finish after the deadline with a list from before it.
@@ -868,7 +869,7 @@ plugin.include(commands)
 
 @plugin.setup
 def _hooks_in_place(ctx: SetupContext) -> None:
-    home, mark = ctx.services.profile_home.resolve(), (routes.VERSION, object())
+    home, mark = ctx.services.profile_home.resolve(), object()
     _HOOKED[home] = mark
     # Hermes may set up the new copy before it cleans up after the old one.
     ctx.on_cleanup(lambda: _HOOKED.pop(home) if _HOOKED.get(home) is mark else None)

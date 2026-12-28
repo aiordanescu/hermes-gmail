@@ -152,7 +152,8 @@ def check(ctx: CliContext, args: Mapping[str, CliValue]) -> CliResult:
             problems.append(problem)
         elif warning := launch_profile.warning(ctx.services):
             notes.append(warning)
-        routes.check(settings, ctx.services)
+        found = routes.check(settings, ctx.services)
+        notes.extend(routes.version_notes(settings, ctx.services, found))
     except config.ConfigError as exc:
         problems.append(f"Bad setting: {exc}")
     for name in CLIENT_VARIABLES:

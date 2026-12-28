@@ -233,7 +233,7 @@ def test_check_warns_about_a_named_launch_and_refuses_standalone(ctx):
     home.mkdir(parents=True)
     ctx.services.profiles.active, ctx.services.profile_home = "mail", home
     result = cli.check(ctx, {})
-    assert result.status == 0 and "NOTE: " in result.text and "hermes -p default gateway" in result.text
+    assert result.status == 0 and "NOTE: Run the gateway in default" in result.text and "as a service" in result.text
     (home / "config.yaml").write_text("gateway: {standalone: true}")
     result = cli.check(ctx, {})
     assert result.status == 1 and "standalone" in result.text
@@ -266,13 +266,37 @@ def test_check_reads_the_current_top_level_routes(ctx):
     ctx.services.profile_home = root / "profiles/mail"
     ctx.services.profiles.active = "mail"
     ctx.services.extra["ignore_rules"] = True
-    (root / "plugins/gmail").mkdir(parents=True)
-    (root / "plugins/gmail/plugin.yaml").write_text("name: gmail-platform\nversion: 2.0.0\n")
     route = {"platform": "gmail", "bot_profile": "mail", "profile": "default", "chat_id": "agent@example.com/clean"}
     config = {"plugins": {"enabled": ["gmail-platform"]}, "gateway": {"multiplex_profiles": True, "profile_routes": [route]}}
     for top, status in [(None, 0), ([], 1), ([route], 0)]:
         (root / "config.yaml").write_text(json.dumps(config | {"profile_routes": top}))
         assert cli.check(ctx, {}).status == status
+
+
+@pytest.mark.parametrize("target", ["default", "mail-clean"])
+def test_check_only_notes_a_different_version_in_a_routed_profile(ctx, target):
+    from gmail import cli
+    root = ctx.services.profile_home
+    ctx.services.profile_home = root / "profiles/mail"
+    ctx.services.profiles.active = "mail"
+    route = {"platform": "gmail", "bot_profile": "mail", "profile": target}
+    plugins = {"enabled": ["gmail-platform"]}
+    (root / "config.yaml").write_text(json.dumps({"plugins": plugins, "multiplex_profiles": True, "profile_routes": [route]}))
+    home = root if target == "default" else root / "profiles" / target
+    if home != root:
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text(json.dumps({"plugins": plugins}))
+    manifest = home / "plugins/gmail-platform/plugin.yaml"
+    for version in (None, "2.0.0", "[", "1.1.0"):
+        if version:
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text(f"name: gmail-platform\nversion: {version}\n")
+        result = cli.check(ctx, {})
+        assert result.status == 0 and "PROBLEM" not in result.text
+        if version == "1.1.0":
+            assert f"NOTE: {target} has" in result.text and f"hermes -p {target} plugins update gmail-platform" in result.text
+        else:
+            assert "plugins update" not in result.text
 
 
 def test_check_warns_even_if_the_second_profile_has_no_config_file(ctx):

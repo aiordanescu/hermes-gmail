@@ -217,8 +217,8 @@ senders in a clean profile without one. A tool of an MCP server that saves somet
 
 ### Several profiles
 
-**Start the gateway with `hermes -p default gateway run` and put the mailbox in a named profile.** Once the gateway opens a second profile, Hermes 1.1.2 and older can't renew the Google sign-in of the
-profile that started it. Hermes usually serves all profiles together (`gateway.multiplex_profiles`). Even if it serves just one, its web server can open another.
+**Start the gateway with `hermes -p default gateway run` and put the mailbox in a named profile.** If you run the gateway as a service, it must belong to `default` too.
+Once the gateway opens a second profile, Hermes 1.1.2 and older can't renew the Google sign-in of the profile that started it. Hermes usually serves all profiles together (`gateway.multiplex_profiles`). Even if it serves just one, its web server can open another.
 
 The plugin refuses a mailbox in `default` with multiplexing on, or in a named profile with `gateway.standalone: true`. The SDK can't tell the plugin which profile started the gateway.
 If you start it in the mailbox profile, mail can still stop at the first renewal.
@@ -257,7 +257,7 @@ Without `ignore_rules` one route is enough to run all mail in `default`: the one
 What goes where:
 
 - **The profile with the mailbox** has the Gmail settings, the `GMAIL_*` lines in its `.env` and the sign-ins. Run the commands for this profile, for example `hermes -p mail-clean gmail check`.
-- **Every profile that runs mail** needs the same plugin version installed and enabled, `default` too. The plugin guards the tools there. SOUL, memory, model, `platform_toolsets.gmail` and skills are those of the
+- **Every profile that runs mail** needs the plugin installed and enabled, including `default` if it runs mail. The plugin guards the tools there. SOUL, memory, model, `platform_toolsets.gmail` and skills are those of the
   profile that runs the mail.
 - **The clean profile** has a context of its own, and that is what these senders get. Hermes writes a standard `SOUL.md` into a new profile, so edit it, and switch its memory off:
 
@@ -268,7 +268,8 @@ What goes where:
 - **`plugins.isolation: host`** doesn't go together with a route: the plugin would be in one process and the turn in another. Leave it at `in_process` in the profile with the mailbox and in those that run its mail.
 
 With `ignore_rules`, the plugin refuses to connect unless the routes keep clean mail apart from ordinary mail. Without it, no route is required.
-A missing or outdated plugin in a target profile or a Gmail route for a thread or guild also stops the connection. A turn in the wrong profile stops before the model sees it.
+A target profile without the plugin enabled or a Gmail route for a thread or guild also stops the connection. A turn in the wrong profile stops before the model sees it.
+If `check` finds a different plugin version in a target profile, it prints a note. Mail still goes through.
 
 #### Move a mailbox to another profile
 
@@ -276,7 +277,8 @@ For the first setup, move the mailbox and its data together.
 
 1. Stop the gateway. Create the profile and install the plugin as above. In `default` the plugin stays enabled.
 2. Move `platforms.gmail` from `~/.hermes/config.yaml` to `~/.hermes/profiles/mail-clean/config.yaml`, and the `GMAIL_*` lines from `~/.hermes/.env` to the `.env` there. Replace the route.
-   Keep or copy the mailbox's `platforms.gmail.channel_overrides` entry in `default` for ordinary mail. That profile chooses the model. Without the entry it may send mail to a different model.
+   Keep the `platforms.gmail.channel_overrides` entry for `agent@example.com` in `default` for ordinary mail. It does not cover `ignore_rules` senders.
+   In `mail-clean`, add [a separate entry](#a-model-of-its-own) for `agent@example.com/clean`. Without its entry, each chat uses its profile's default model.
 3. Move the data, before the gateway starts with the new settings. Take the whole folder: next to `gmail.db` there can be two files that belong to it.
 
    ```sh
@@ -294,13 +296,17 @@ Conversations belong to the profile that ran them. In this setup ordinary mail s
 
 ### A model of its own
 
-The mailbox is the channel, so one entry sets the model for all mail that runs in the profile with the mailbox. Mail that a route sends to another profile uses the model of that one.
+Set the model for each chat in the profile that runs it. The entry for `agent@example.com` covers ordinary mail only.
+Mail from `ignore_rules` senders runs in `agent@example.com/clean`. Without its own entry, it uses the clean profile's default model.
+
+Put each entry below in the matching profile's `config.yaml`.
 
 ```yaml
 platforms:
   gmail:
     channel_overrides:
-      agent@example.com: {provider: my-local-server, model: my-model}
+      agent@example.com: {provider: my-local-server, model: my-model}        # ordinary mail
+      agent@example.com/clean: {provider: my-local-server, model: my-model}  # ignore_rules
 agent:
   reasoning_overrides:
     my-model: high      # applies to this model everywhere
@@ -369,7 +375,8 @@ When Gmail refuses the account as a whole, for example because the sign-in was r
   stored until the turn is over.
 - **Hermes keeps the conversations.** Like those of every channel they are in its session database, `state.db` of the profile that ran the mail: the text of the mail, the answer and the tool calls, also with
   `no_memory_writes`. Its log has the subject and the first words of every mail.
-- **Outside its own data** it reads Hermes's `config.yaml` and the scripts you name in `tools.scripts`.
+- **Outside its own data** it reads `config.yaml` in `default`, in the mailbox profile and in each profile that runs mail. It also reads the scripts you name in `tools.scripts`.
+  `gmail check` reads the plugin's `plugin.yaml` in routed profiles to compare versions and checks other profiles' Gmail stores (`gmail.db`) for the same mailbox.
 - **Cost.** Every approved mail is at least one agent turn on your model. The Gmail API is free within its quota. Pub/Sub has a free monthly allowance, which one mailbox should stay far below;
   see [Google's prices](https://cloud.google.com/pubsub/pricing).
 

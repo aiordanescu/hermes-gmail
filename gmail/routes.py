@@ -90,8 +90,7 @@ def _profile(routes: list, own: str, chat: str, sender: str) -> str:
     return found
 
 
-def home(settings: Settings, services: Services, sender: str, found: list,
-         hooked: dict[Path, object] | None = None) -> Path:
+def home(settings: Settings, services: Services, sender: str, found: list) -> Path:
     """The home of the profile that runs this sender's mail, resolved. ConfigError when that is not the right one."""
     root, own = root_home(services), services.profiles.active
     profile = _profile(found, own, chat_id(settings, sender), sender)
@@ -113,27 +112,34 @@ def home(settings: Settings, services: Services, sender: str, found: list,
         # What receives a mail and the hooks that guard its turn would be in two processes.
         raise ConfigError(f"mail for the profile {profile} needs plugins.isolation: in_process there and in the profile"
                           " with the mailbox. With host nobody would get an answer from the agent")
-    # During an update the old hooks can still be loaded after the file has changed. Older hooks
-    # registered a plain object without a version.
-    mark = hooked.get(target.resolve()) if hooked else None
-    loaded = mark[0] if isinstance(mark, tuple) else mark
-    if not _same_version(target) or (mark is not None and loaded != VERSION):
-        raise ConfigError(f"the profile {profile} needs the same version of {PLUGIN} as the mailbox."
-                          f" Run: hermes -p {profile} plugins update {PLUGIN} and restart the gateway")
     return target.resolve()
 
 
-VERSION = _load(Path(__file__).parent, "plugin.yaml").get("version")
+def version_notes(settings: Settings, services: Services, found: list) -> list[str]:
+    """Only for gmail check. Profiles update independently, and local copies may have other folder names."""
+    def version(folder: Path) -> str:
+        try:
+            manifest = _load(folder, "plugin.yaml")
+        except Exception:  # An unreadable or broken manifest must never fail gmail check.
+            return ""
+        value = manifest.get("version")
+        return value if manifest.get("name") == PLUGIN and isinstance(value, str) else ""
 
-
-def _same_version(home: Path) -> bool:
-    """Hermes installs by plugin name. A local copy can also use the source folder's name."""
-    versions = []
-    for name in {PLUGIN, "gmail", Path(__file__).parent.name}:
-        manifest = _load(home / "plugins" / name, "plugin.yaml")
-        if manifest.get("name") == PLUGIN:
-            versions.append(manifest.get("version"))
-    return bool(VERSION) and versions == [VERSION]
+    current = version(Path(__file__).parent)
+    if not current:
+        return []
+    root, own = root_home(services), services.profiles.active
+    targets = {_profile(found, own, chat_id(settings, sender), sender) for sender in _samples(settings)}
+    notes = []
+    for profile in sorted(targets - {own}):
+        target = root if profile == "default" else root / "profiles" / profile
+        for name in {PLUGIN, "gmail", Path(__file__).parent.name}:
+            other = version(target / "plugins" / name)
+            if other and other != current:
+                notes.append(f"{profile} has a different version of {PLUGIN}."
+                             f" Run: hermes -p {profile} plugins update {PLUGIN}")
+                break
+    return notes
 
 
 def _isolated(plugins: dict[str, Any]) -> bool:

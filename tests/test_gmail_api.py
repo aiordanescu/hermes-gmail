@@ -212,8 +212,8 @@ def test_a_reply_joins_the_thread_and_is_found_by_its_id(gmail, client):
     headers = {header["name"]: header["value"] for header in sent["payload"]["headers"]}
     assert headers["X-Hermes-Reply-Id"] == "r-1" and headers["Message-ID"] != "<ours@example.com>"
     assert "SENT" in sent["labelIds"] and gmail.sent()[0].text == "An answer"
-    assert client.find_reply(thread_id, "r-1", thread_id)["id"] == answer["id"]
-    assert client.find_reply(thread_id, "r-2", thread_id) is None and gmail.bodies_read() == []
+    assert client.find_reply(thread_id, "r-1", thread_id, int(time.time()))["id"] == answer["id"]
+    assert client.find_reply(thread_id, "r-2", thread_id, int(time.time())) is None and gmail.bodies_read() == []
 
 
 @pytest.mark.parametrize("trouble, kind, arrives", [
@@ -238,7 +238,7 @@ def test_one_attempt_and_what_its_failure_means(gmail, client, trouble, kind, ar
         go()
     assert type(error.value) is kind
     assert gmail.paths() == ["/profile", "/messages/send"] and len(gmail.sent()) == arrives
-    assert bool(client.find_reply(thread_id, "r-1", thread_id)) == arrives
+    assert bool(client.find_reply(thread_id, "r-1", thread_id, int(time.time()))) == arrives
 
 
 @pytest.mark.parametrize("trouble, kind", [
@@ -298,7 +298,7 @@ def test_the_second_attempt_after_a_401_can_be_ambiguous_too(gmail, client, trou
     with pytest.raises(Ambiguous):
         go()
     assert gmail.paths("POST").count("/messages/send") == 2 and len(gmail.sent()) == arrives
-    assert bool(client.find_reply(thread_id, "r-1", thread_id)) == arrives
+    assert bool(client.find_reply(thread_id, "r-1", thread_id, int(time.time()))) == arrives
 
 
 def test_a_token_that_is_refused_twice_is_given_up(gmail, client):
@@ -469,16 +469,31 @@ def test_the_reply_is_found_in_a_long_thread(gmail, client):
     sent_id = go()["id"]
     for number in range(150):
         gmail.deliver(thread_id=thread_id, subject=f"Re: {number}")
-    assert client.find_reply(thread_id, "r-1", thread_id)["id"] == sent_id
+    assert client.find_reply(thread_id, "r-1", thread_id, int(time.time()))["id"] == sent_id
 
 
 def test_a_reply_that_gmail_put_into_a_new_thread_is_found(gmail, client):
     thread_id, _ = send(gmail, client)
     sent = client.send(REPLY.replace(b"mail-1@", b"other@") % b"r-1", thread_id)
     assert sent["threadId"] != thread_id
-    assert client.find_reply(thread_id, "r-1", thread_id)["id"] == sent["id"]
+    assert client.find_reply(thread_id, "r-1", thread_id, int(time.time()))["id"] == sent["id"]
     del gmail.mails[thread_id]
-    assert client.find_reply(thread_id, "r-1", thread_id)["id"] == sent["id"]
+    assert client.find_reply(thread_id, "r-1", thread_id, int(time.time()))["id"] == sent["id"]
+
+
+def test_a_deleted_original_limits_the_search_to_a_day_before_receipt(gmail, client):
+    received_at = int(time.time()) - 3 * 86400
+    for i in range(100):
+        gmail.deliver(labels=["SENT"], received_at=received_at - 86400 - 100 + i)
+    original = gmail.deliver(received_at=received_at - 7200)
+    del gmail.mails[original]
+    # Gmail's clock is two hours behind the clock that wrote received_at.
+    sent = gmail.deliver(labels=["SENT"], received_at=received_at - 7199, headers={"X-Hermes-Reply-Id": "r-1"})
+    gmail.deliver(labels=["SENT"], received_at=received_at - 7198)
+    assert client.find_reply(original, "r-1", original, received_at)["id"] == sent
+    gmail.calls.clear()
+    assert client.find_reply(original, "r-2", original, received_at) is None
+    assert len(gmail.calls) < 10
 
 
 def test_a_reply_in_a_new_thread_is_found_behind_much_newer_mail(gmail, client):
@@ -488,9 +503,9 @@ def test_a_reply_in_a_new_thread_is_found_behind_much_newer_mail(gmail, client):
     sent = client.send(REPLY.replace(b"mail-1@", b"other@") % b"r-1", thread_id)
     for _ in range(60):
         gmail.deliver(labels=["SENT"])
-    assert client.find_reply(thread_id, "r-1", thread_id)["id"] == sent["id"]
+    assert client.find_reply(thread_id, "r-1", thread_id, int(time.time()))["id"] == sent["id"]
     gmail.calls.clear()
-    assert client.find_reply(thread_id, "r-2", thread_id) is None
+    assert client.find_reply(thread_id, "r-2", thread_id, int(time.time())) is None
     assert gmail.paths().count("/messages") == 2 and len(gmail.calls) < 70  # it stops at mail that is older
 
 
@@ -499,7 +514,7 @@ def test_a_reply_that_gmail_shows_in_one_place_only_is_found(gmail, client, hidd
     thread_id, go = send(gmail, client)
     go()
     gmail.hidden = hidden
-    assert bool(client.find_reply(thread_id, "r-1", thread_id)) is found
+    assert bool(client.find_reply(thread_id, "r-1", thread_id, int(time.time()))) is found
 
 
 def test_a_reply_that_shows_up_during_the_search_is_found(gmail, client):
@@ -511,20 +526,20 @@ def test_a_reply_that_shows_up_during_the_search_is_found(gmail, client):
         if gmail.paths()[-2:-1] == ["/messages"]:  # the thread is read after the list
             gmail.hidden = set()
     gmail.on_call = look
-    assert client.find_reply(thread_id, "r-1", thread_id)
+    assert client.find_reply(thread_id, "r-1", thread_id, int(time.time()))
 
 
 def test_only_sent_mail_counts_as_our_reply(gmail, client):
     thread_id, _ = send(gmail, client)
     gmail.deliver(thread_id=thread_id, headers={"X-Hermes-Reply-Id": "r-1"})
-    assert client.find_reply(thread_id, "r-1", thread_id) is None
+    assert client.find_reply(thread_id, "r-1", thread_id, int(time.time())) is None
 
 
 def test_not_being_able_to_look_is_not_the_same_as_not_found(gmail, client):
     thread_id, _ = send(gmail, client)
     gmail.fail("/threads/", status=503, times=None)
     with pytest.raises(Ambiguous):
-        client.find_reply(thread_id, "r-1", thread_id)
+        client.find_reply(thread_id, "r-1", thread_id, int(time.time()))
 
 
 # -- What is said --------------------------------------------------------------

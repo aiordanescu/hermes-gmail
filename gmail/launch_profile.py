@@ -25,8 +25,7 @@ def problem(services: "Services") -> str:
 def warning(services: "Services") -> str:
     """What depends on how the gateway is started and which profiles its web server opens."""
     if services.profiles.active != "default":
-        return ("Start the gateway with hermes -p default gateway run. If you start it in this profile, Hermes"
-                " cannot renew its sign-in once the gateway opens another profile.")
+        return "Run the gateway in default (hermes -p default gateway run), even as a service."
     if any(name != "default" for name in services.profiles.names):
         return ("There is another profile. Even if the gateway serves only this one, its web server can open the"
                 " other one. " + ADVICE)

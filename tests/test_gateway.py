@@ -995,6 +995,29 @@ def test_scripts_use_the_home_of_the_turn(gmail, gateway, layout):
     assert "hello from mail-clean" in only_reply(gmail, bob).text
 
 
+def test_an_older_plugin_version_in_the_profile_that_answers(gmail, gateway):
+    mailbox, ordinary, routes = LAYOUTS["ordinary mail in the default profile"]
+    gw = gateway(start=False, clean={}, mailbox=mailbox, routes=routes)
+    manifest = gw.homes[ordinary] / "plugins/gmail/plugin.yaml"
+    manifest.write_text(re.sub(r"(?m)^version: .*", "version: 1.1.0", manifest.read_text()))
+    gw.start()
+    mail = gmail.deliver(text="[[say still answering]]")
+    finished(gw, mail)
+    assert only_reply(gmail, mail).text.strip() == "still answering"
+
+
+def test_clean_mail_has_its_own_model_override(gmail, model, gateway):
+    mailbox, _, routes = LAYOUTS["ordinary mail in the default profile"]
+    gw = gateway(start=False, clean={}, mailbox=mailbox, routes=routes, extra={"senders": {BOB: {"ignore_rules": True}}})
+    overrides = gw.config["platforms"]["gmail"]["channel_overrides"]
+    overrides[gmail.address + "/clean"] = overrides[gmail.address]
+    gw.write_config()
+    gw.start()
+    mail = gmail.deliver(sender=BOB, text="[[say clean mail]]")
+    finished(gw, mail)
+    assert {body["model"] for body in requests_with(model, "say clean mail")} == {"local"}
+
+
 def test_routes_stay_until_restart(gmail, gateway):
     mailbox, _, routes = LAYOUTS["ordinary mail in the default profile"]
     gw = gateway(clean={}, mailbox=mailbox, routes=routes)

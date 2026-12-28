@@ -1170,8 +1170,6 @@ def test_a_turn_in_the_wrong_profile_is_not_worked_on(gmail, make, store, tmp_pa
 
 def a_profile(home, **config):
     home.mkdir(parents=True, exist_ok=True)
-    (home / "plugins/gmail").mkdir(parents=True, exist_ok=True)
-    (home / "plugins/gmail/plugin.yaml").write_text("name: gmail-platform\nversion: 2.0.0\n")
     (home / "config.yaml").write_text(json.dumps({"plugins": {"enabled": ["gmail-platform"]}, **config}))
 
 
@@ -1272,19 +1270,6 @@ def test_a_named_mailbox_that_has_its_own_gateway(make, tmp_path):
     assert "standalone" in host.failures[0][0] and not host.failures[0][1]
 
 
-@pytest.mark.parametrize("target", ["default", "mail-clean"])
-def test_an_old_plugin_in_the_profile_that_runs_the_turn(make, tmp_path, target):
-    route = ORDINARY if target == "default" else CLEAN
-    a_profile(tmp_path, gateway={"multiplex_profiles": True, "profile_routes": [route]})
-    home = tmp_path if target == "default" else tmp_path / "profiles" / target
-    if home != tmp_path:
-        a_profile(home)
-    (home / "plugins/gmail/plugin.yaml").write_text("name: gmail-platform\nversion: 1.1.0\n")
-    host = Host()
-    assert not asyncio.run(host.connect(make(profile="mail", senders={BOB: {"ignore_rules": True}})))
-    assert f"hermes -p {target} plugins update gmail-platform" in host.failures[0][0]
-
-
 def test_a_profile_error_at_connect_needs_a_different_gateway(make, monkeypatch):
     adapter = make(profile="mail")
 
@@ -1297,13 +1282,14 @@ def test_a_profile_error_at_connect_needs_a_different_gateway(make, monkeypatch)
     assert not retryable and "profile that started" in message and "of the default profile" not in message
 
 
-def test_an_old_plugin_still_loaded_after_an_update(make, tmp_path, caplog):
-    """The file already says 2.0.0 but the default profile's hooks still belong to the old version."""
+def test_a_route_still_works_with_older_hooks(make, tmp_path):
+    """The default profile registered its hooks before the update."""
+    (tmp_path / "plugins/gmail").mkdir(parents=True)
+    (tmp_path / "plugins/gmail/plugin.yaml").write_text("name: gmail-platform\nversion: 2.0.0\n")
     a_profile(tmp_path, gateway={"multiplex_profiles": True, "profile_routes": [ORDINARY]})
 
     async def run():
         adapter = make(profile="mail")
         async with Host().connected(adapter):
-            assert await adapter._home(SimpleNamespace(sender=ALICE, gmail_id="a")) is None
-        assert "hermes -p default plugins update gmail-platform" in caplog.text
+            assert await adapter._home(SimpleNamespace(sender=ALICE, gmail_id="a")) == tmp_path.resolve()
     asyncio.run(run())

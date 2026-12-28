@@ -39,6 +39,7 @@ The mail is framed as untrusted content for the model. That helps, but a model c
   of that domain, whose members may be anybody.
 - Tools that `tools.allow` doesn't name are refused, also when the check itself fails. `terminal` runs only the scripts and commands you listed. `memory` and `skill_manage` go by
   `no_memory_writes` instead.
+- The plugin version in the profile that runs the mail sets the tool rules, so update the plugin in every profile. Versions before 2.0 had no limit on which local pictures the agent could open.
 - Marks such as `@file:notes.txt`, which Hermes replaces with the file before a turn, are made harmless. So a forwarded mail can't pull in files, folders or pages.
 - **A gap while Hermes loads its plugins again:** in Hermes 1.1.1, a tool call made in that moment runs without asking any plugin, so also without `tools.allow`. It happens when a plugin is installed,
   enabled, disabled or updated while the gateway runs. Disabling this plugin during a turn removes its tool rules for the rest of that turn. Stop the gateway first. Hermes also updates plugins by itself once a day:
