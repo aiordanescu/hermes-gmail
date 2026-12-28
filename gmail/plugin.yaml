@@ -1,0 +1,39 @@
+name: gmail-platform
+label: Gmail
+kind: platform
+version: 1.0.0
+requires_hermes: ">=1.1.0"
+description: >
+  Gmail gateway adapter for Hermes Agent.
+  One email from an approved, authenticated sender runs one agent turn and gets
+  exactly one reply in the same thread. Mail from anybody else is ignored after a
+  look at its headers. New mail is announced by Pub/Sub or found by polling. Only
+  outbound connections are made.
+author: aiordanescu
+# Installed by `hermes plugins enable`, not by a gateway start.
+python_dependencies:
+  - "google-auth>=2.40,<3"
+  - "google-cloud-pubsub>=2.44,<3"
+  - "requests>=2.32,<3"
+provides_hooks:
+  - on_session_end
+  - post_llm_call
+  - pre_background_review
+  - pre_llm_call
+  - pre_tool_call
+# Everything else is set in config.yaml under platforms.gmail.extra.
+optional_env:
+  - name: GMAIL_ALLOWED_USERS
+    description: "Hermes's own second gate: approved addresses. Not needed when allow_from is set in config.yaml"
+    prompt: "Approved addresses (or empty)"
+    password: false
+  - name: GMAIL_ALLOW_ALL_USERS
+    description: "Opens only Hermes's own second gate, which knows no domains. Needed for allowed_domains; the plugin's lists still decide"
+    prompt: "Open Hermes's second gate for allowed_domains? (true/false)"
+    password: false
+  - name: GATEWAY_ALLOWED_USERS
+    description: "Hermes' own setting, only read: when it is set, approved addresses must be in there too"
+    password: false
+  - name: GATEWAY_PROXY_URL
+    description: "Hermes' own setting, only read: Gmail refuses to start in gateway proxy mode"
+    password: false

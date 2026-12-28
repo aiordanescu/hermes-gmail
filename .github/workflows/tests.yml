@@ -1,0 +1,43 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: uvx ruff check .
+      - run: uv run pytest -n 4
+
+  gateway:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: plugin
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: 4f19896848cf7d09d934ec99c12f1c2e6c7de6ec  # 1.1.1
+          path: hermes
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+      - working-directory: hermes  # without this package the gateway tests would be skipped
+        run: uv run --extra all --extra google-chat python -c "import hermes_sdk"
+      - working-directory: hermes
+        run: uv run --extra all --extra google-chat --with pytest --with pytest-xdist python -m pytest -n 4 ../plugin/tests

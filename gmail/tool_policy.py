@@ -1,0 +1,264 @@
+"""Which tool calls a mail may cause.
+
+A safety net against careless instructions and against ones that came in with a forwarded mail or a web page. It is not
+a sandbox: whoever can make the model write code can hide what the code does. What a mail must never reach has to be
+out of reach of the whole Hermes process.
+"""
+
+import ast
+import hashlib
+import ipaddress
+import re
+import shlex
+import socket
+import unicodedata
+from collections.abc import Iterable, Mapping
+from importlib import import_module
+from pathlib import Path
+
+from .config import SIMPLE_COMMAND_RE, ScriptRule, ToolRules, expand_path
+
+
+MEMORY_TOOLS = frozenset({"memory", "skill_manage"})
+
+
+def request_id(gmail_id: str) -> str:
+    return hashlib.sha256(f"hermes-gmail-request:{gmail_id}".encode()).hexdigest()[:16]
+
+
+def refusal(tool_name: str, args: Mapping[str, object], rules: ToolRules, request_id: str, hermes_home: Path,
+            writes_memory: bool) -> str | None:
+    """Why the call is refused, in words the model can act on. None: it may run. ``writes_memory`` alone decides about
+    the tools that leave something behind for later sessions, whatever the rules list."""
+    if tool_name in MEMORY_TOOLS:
+        return None if writes_memory else "Nothing from this sender's mail is kept, so memory and skills stay closed."
+    if tool_name not in rules.allow:
+        return f"The tool {tool_name} is not available for email."
+    if tool_name == "terminal":
+        return _terminal(args, rules, request_id, hermes_home)
+    if tool_name == "browser_exec":
+        return _browser(args, rules)
+    return None
+
+
+def _surplus(args: Mapping[str, object], known: set[str]) -> str:
+    """The first option that is switched on and not known to be harmless."""
+    return next((name for name, value in args.items() if name not in known and value), "")
+
+
+# -- terminal -----------------------------------------------------------------
+
+
+def _terminal(args: Mapping[str, object], rules: ToolRules, request_id: str, hermes_home: Path) -> str | None:
+    if option := _surplus(args, {"command", "timeout"}):
+        return f"For email the terminal takes only command and timeout, not {option}."
+    command = args.get("command")
+    command = command.strip() if isinstance(command, str) else ""
+    if command in rules.commands:
+        return None
+    # The shell fills in $HERMES_HOME. The name stays a visible placeholder here, so nothing else can use a $.
+    plain, filled = re.subn(
+        r"""^(python3 +["]?)\$(?:HERMES_HOME|\{HERMES_HOME\})(?=/)""", r"\1/HERMES_HOME", command)
+    if not SIMPLE_COMMAND_RE.fullmatch(plain):
+        return ("For email the terminal runs one simple command: no line breaks, pipes, ;, &, redirections, variables "
+                "or wildcards. Put arguments that need such characters in single quotes.")
+    program, *words = shlex.split(plain)
+    script = words[0] if words else ""
+    if filled:
+        script = f"{hermes_home}{script.removeprefix('/HERMES_HOME')}"
+    rule = _script_rule(script, rules.scripts, hermes_home) if program == "python3" else None
+    if rule is None:
+        allowed = [*sorted(rules.commands), *(f"python3 {rule.path} ..." for rule in rules.scripts)]
+        return f"For email the terminal runs only: {'; '.join(allowed) or 'nothing'}."
+    if rule.request_id_flag and not _has_request_id(words[1:], rule.request_id_flag, request_id):
+        return f"Run the script with {rule.request_id_flag} {request_id}, exactly once."
+    return None
+
+
+def _script_rule(script: str, scripts: Iterable[ScriptRule], hermes_home: Path) -> ScriptRule | None:
+    if not Path(script).is_absolute():  # it would depend on the folder the terminal happens to be in
+        return None
+    return next((rule for rule in scripts
+                 if Path(script).resolve() == expand_path(rule.path, hermes_home).resolve()), None)
+
+
+def _has_request_id(words: list[str], flag: str, request_id: str) -> bool:
+    """argparse also takes a shortened flag, and the last one counts, so there must be no other that could mean it."""
+    words = words[:words.index("--")] if "--" in words else words
+    names = [word.partition("=")[0] for word in words]
+    meant = [at for at, name in enumerate(names) if len(name) > 2 and flag.startswith(name)]
+    if len(meant) != 1 or names[meant[0]] != flag:
+        return False
+    at = meant[0]
+    return words[at] == f"{flag}={request_id}" or words[at:at + 2] == [flag, request_id]
+
+
+# -- browser_exec -------------------------------------------------------------
+
+_MODULES = ("json", "re", "time", "math", "html", "datetime", "urllib.parse")
+_FORBIDDEN = frozenset({
+    # Python itself
+    "open", "exec", "eval", "compile", "__import__", "input", "globals", "locals", "vars", "breakpoint", "getattr",
+    "setattr", "delattr",
+    # The browser helpers bring these along without an import.
+    "os", "sys", "subprocess", "socket", "shutil", "importlib", "builtins", "pathlib", "Path",
+    # A helper that hands a file of this machine to a web page
+    "upload_file"})
+_NAVIGATION = frozenset({"goto_url", "new_tab", "http_get"})
+_GAP = "\ufffc"  # stands for a part of a text that is only known when the code runs
+
+_JOINED_RE = re.compile(r"""['"`]\s*\+\s*['"`]""")
+_ESCAPE_RE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u\{?([0-9a-fA-F]{4,5})\}?)")
+_SECRETS_RE = re.compile(
+    # JavaScript: x.cookie and x["cookie"], but not the .cookie-banner that a page wants clicked away
+    r"""[\w$)\]]\s*\??\.\s*cookie\b(?![-\w])|\[\s*['"`]\s*cookie\b|\{\s*cookie\s*[,}:]"""
+    r"|\b(?:cookieStore|localStorage|sessionStorage|indexedDB|caches\.\w|showOpenFilePicker|showSaveFilePicker)"
+    r"|\.download\s*=|setAttribute\(\s*['\"`]download"
+    # The devtools protocol
+    r"|\b(?:Storage|DOMStorage|IndexedDB|CacheStorage|FileSystem|IO|Browser)\.[a-zA-Z]|\b(?:Network|Page)\.\w*Cookie"
+    r"|\bPage\.setDownload|\.setFileInputFiles")
+_HIDING_RE = re.compile(r"\beval\s*\(|\batob\s*\(|\bFunction\s*\(")
+_SCHEME_RE = re.compile(r"\b([a-z][a-z0-9+.-]*):/|\b(view-source|javascript):", re.IGNORECASE)
+_URL_RE = re.compile(r"""\bhttps?:[/\\]*([^/\\?#\s'"`<>)]*)""", re.IGNORECASE)
+_IP_RE = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\d)")
+_LOCAL_SUFFIXES = (".localhost", ".local", ".lan", ".internal", ".home", ".home.arpa")
+
+
+def _browser(args: Mapping[str, object], rules: ToolRules) -> str | None:
+    if option := _surplus(args, {"code", "session", "timeout_s"}):
+        return f"For email browser_exec takes only code, session and timeout_s, not {option}."
+    code = args.get("code")
+    try:
+        tree = ast.parse(code if isinstance(code, str) else "")
+        problem = _names_problem(tree) or next(
+            filter(None, (_text_problem(text, rules.browser_blocked_hosts) for text in _texts(tree))), "")
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return "This is not valid Python."
+    return f"For email browser_exec does not allow this: {problem}." if problem else None
+
+
+def _names_problem(tree: ast.AST) -> str:
+    modules = {name.partition(".")[0]: name.partition(".")[0] for name in _MODULES}
+    modules_used = set()  # ids of the nodes that name a module in order to use something of it
+    nodes = list(ast.walk(tree))
+    stored = {node.id for node in nodes if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load)}
+    stored |= {node.arg for node in nodes if isinstance(node, ast.arg)}
+    # An ordinary variable may be called html or time, as long as the module of that name is not imported.
+    modules = {name: module for name, module in modules.items() if name not in stored}
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in _MODULES:
+                    return f"import of {alias.name}"
+                modules[alias.asname or alias.name.partition(".")[0]] = (
+                    alias.name if alias.asname else alias.name.partition(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                full = f"{node.module}.{alias.name}"
+                if node.level or full not in _MODULES and not _public(node.module, alias.name):
+                    return f"import of {full}"
+                name = alias.asname or alias.name
+                if full in _MODULES:
+                    modules[name] = full
+                else:  # datetime is now the class, not the module
+                    modules.pop(name, None)
+
+    def module(node: ast.AST) -> str:
+        """The module an expression names, or ""."""
+        if isinstance(node, ast.Name):
+            return modules.get(node.id, "")
+        if isinstance(node, ast.Attribute) and node.attr == "parse" and module(node.value) == "urllib":
+            return "urllib.parse"
+        return ""
+
+    for node in nodes:  # ast.walk goes from the outside in, so x.y comes before x
+        if isinstance(node, ast.Attribute):
+            used = module(node.value)
+            if used:
+                modules_used.add(id(node.value))
+            if used and not module(node) and not _public(used, node.attr):
+                return f"{used}.{node.attr}"
+            if node.attr.startswith("__") or not used and node.attr in _FORBIDDEN:
+                return node.attr
+        if isinstance(node, ast.Name) and (node.id in _FORBIDDEN or node.id.startswith("__")):
+            return node.id
+        if module(node) and isinstance(getattr(node, "ctx", None), ast.Load) and id(node) not in modules_used:
+            return f"{module(node)} without naming what is used of it"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            first = next(iter(node.args), None) or next((word.value for word in node.keywords if word.arg in (
+                "url", "method")), None)
+            text = _text(first)
+            if node.func.id == "cdp" and (text is None or _GAP in text):
+                return "cdp with a method that is not written out"
+            if node.func.id in _NAVIGATION and text and text != "about:blank" and not re.match(
+                    rf"https?://|{_GAP}", text, re.IGNORECASE):
+                return "an address that does not start with http:// or https://"
+    return ""
+
+
+def _public(module: str | None, name: str) -> bool:
+    """json.codecs.open or re.enum.sys would lead out of the module."""
+    if module not in _MODULES:
+        return False
+    found = import_module(module)
+    return name in getattr(found, "__all__", dir(found)) and not name.startswith("_")
+
+
+def _text(node: ast.AST | None) -> str | None:
+    """The text an expression makes, with a _GAP for what is not written out. None when it is no text."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        return node.value if isinstance(node.value, str) else node.value.decode("latin-1")
+    if isinstance(node, ast.JoinedStr):
+        return "".join(_text(part) or _GAP for part in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _text(node.left), _text(node.right)
+        return None if left is None and right is None else (left or _GAP) + (right or _GAP)
+    return None
+
+
+def _texts(node: ast.AST) -> Iterable[str]:
+    """Every text in the code, each as long as it gets, and those inside its gaps."""
+    text = _text(node)
+    if text is not None:
+        yield text
+    for child in ast.iter_child_nodes(node):
+        if text is None or _text(child) is None:
+            yield from _texts(child)
+
+
+def _text_problem(text: str, blocked: Iterable[str]) -> str:
+    text = _ESCAPE_RE.sub(lambda found: chr(int(found[1] or found[2], 16)), text)
+    text = _JOINED_RE.sub("", unicodedata.normalize("NFKC", text).replace("\u3002", "."))
+    if _SECRETS_RE.search(text):
+        return "cookies, stored data, downloads or files of the browser"
+    if _HIDING_RE.search(text):
+        return "code that is put together while it runs"
+    if any((scheme[1] or scheme[2]).lower() not in ("http", "https") for scheme in _SCHEME_RE.finditer(text)):
+        return "an address that does not start with http:// or https://"
+    lower = text.lower()
+    if host := next((host for host in blocked if re.search(rf"(?<![\w-]){re.escape(host)}(?![\w-])", lower)), ""):
+        return f"the site {host}"
+    if any(_is_local(host) for host in _IP_RE.findall(text)) or re.search(r"\blocalhost\b", lower):
+        return "an address in the local network"
+    for match in _URL_RE.finditer(text):
+        host = match[1]
+        if not host and match.end() == len(text):  # only a prefix, for example to compare with
+            continue
+        if _GAP in host:
+            return "a web address whose host is not written out"
+        if "@" in host or _is_local(host):
+            return "an address in the local network, or one with a user name in it"
+    return ""
+
+
+def _is_local(host: str) -> bool:
+    """Whether a host, as written in an address, is not a public one. Never looks a name up."""
+    host = re.sub(r":\d*$", "", host).lower().rstrip(".")
+    try:
+        address = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        try:  # browsers also read 2130706433, 0x7f.1 and 127.1 as addresses
+            address = ipaddress.ip_address(socket.inet_aton(host))
+        except (OSError, ValueError):
+            return "." not in host or "%" in host or host.endswith(_LOCAL_SUFFIXES)
+    return not (getattr(address, "ipv4_mapped", None) or address).is_global
