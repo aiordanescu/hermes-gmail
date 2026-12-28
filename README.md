@@ -34,7 +34,7 @@ It uses the Gmail API and the Hermes plugin SDK (`hermes_sdk`), so it needs Herm
 
 Give the agent a mailbox of its own. Never use your personal one: the agent answers from it.
 
-> **Do you use Hermes profiles, or `ignore_rules`?** Then the mailbox can't be in the `default` profile: Hermes 1.1.2 and older can't renew its sign-in there. Follow the steps below in another profile, with
+> **Do you use several profiles or `ignore_rules`?** Start the gateway in `default`. Set up the mailbox in a named profile with
 > `hermes -p <profile>` and the files in `~/.hermes/profiles/<profile>/`. Mail can still run in `default`. See [Several profiles](#several-profiles).
 
 1. **Google Cloud project.** In the [Cloud console](https://console.cloud.google.com/), create or choose a project and enable the
@@ -217,13 +217,15 @@ senders in a clean profile without one. A tool of an MCP server that saves somet
 
 ### Several profiles
 
-When there is a second profile, one gateway serves all of them (`gateway.multiplex_profiles`). Hermes switches that on by itself.
+**Start the gateway with `hermes -p default gateway run` and put the mailbox in a named profile.** Once the gateway opens a second profile, Hermes 1.1.2 and older can't renew the Google sign-in of the
+profile that started it. Hermes usually serves all profiles together (`gateway.multiplex_profiles`). Even if it serves just one, its web server can open another.
 
-> **The mailbox can't be in the `default` profile then.** Hermes 1.1.2 and older can't renew a Google sign-in of the `default` profile while the gateway serves several. The channel would stop within the hour, so
-> the plugin refuses to connect, and `hermes gmail check` says so. Any other profile works, and the mail can still run in `default`.
+The plugin refuses a mailbox in `default` with multiplexing on, or in a named profile with `gateway.standalone: true`. The SDK can't tell the plugin which profile started the gateway.
+If you start it in the mailbox profile, mail can still stop at the first renewal.
 
 These two setups work, and the tests run both in a real gateway. In both, mail of senders with `ignore_rules` runs in the chat `agent@example.com/clean` and everybody else's in `agent@example.com`. A chat without a
-route runs in the profile that has the mailbox. The routes go into the `config.yaml` of the `default` profile.
+route runs in the profile that has the mailbox. Put the routes in the `config.yaml` of `default`. A top-level `profile_routes` list wins over `gateway.profile_routes`.
+Restart the gateway after edits. The plugin takes the routes when it connects. `check` reads the file as it is now.
 
 **1. Your usual agent answers, and `ignore_rules` senders get a clean one.** The mailbox is in the clean profile, and one route sends ordinary mail to `default`:
 
@@ -254,9 +256,8 @@ Without `ignore_rules` one route is enough to run all mail in `default`: the one
 
 What goes where:
 
-- **The profile with the mailbox** has `platforms.gmail` in its `config.yaml`, the `GMAIL_*` lines in its `.env` and the sign-ins. Leave them out of all others. Run the commands for this profile, for example
-  `hermes -p mail-clean gmail check`.
-- **Every profile that runs mail** needs the plugin installed and enabled, `default` too. The plugin guards the tools there. SOUL, memory, model, `platform_toolsets.gmail` and skills are those of the
+- **The profile with the mailbox** has the Gmail settings, the `GMAIL_*` lines in its `.env` and the sign-ins. Run the commands for this profile, for example `hermes -p mail-clean gmail check`.
+- **Every profile that runs mail** needs the same plugin version installed and enabled, `default` too. The plugin guards the tools there. SOUL, memory, model, `platform_toolsets.gmail` and skills are those of the
   profile that runs the mail.
 - **The clean profile** has a context of its own, and that is what these senders get. Hermes writes a standard `SOUL.md` into a new profile, so edit it, and switch its memory off:
 
@@ -266,21 +267,25 @@ What goes where:
 
 - **`plugins.isolation: host`** doesn't go together with a route: the plugin would be in one process and the turn in another. Leave it at `in_process` in the profile with the mailbox and in those that run its mail.
 
-The gateway doesn't connect to Gmail while a route or the plugin in one of these profiles is missing, when `ignore_rules` mail would run in the same profile as other mail, or when a
-`gmail` route names a thread. A turn that still ends up in the wrong profile is stopped before the model sees it.
+With `ignore_rules`, the plugin refuses to connect unless the routes keep clean mail apart from ordinary mail. Without it, no route is required.
+A missing or outdated plugin in a target profile or a Gmail route for a thread or guild also stops the connection. A turn in the wrong profile stops before the model sees it.
 
 #### Move a mailbox to another profile
 
-Nothing is forgotten or answered twice if the plugin's data moves along. For the first setup:
+For the first setup, move the mailbox and its data together.
 
 1. Stop the gateway. Create the profile and install the plugin as above. In `default` the plugin stays enabled.
 2. Move `platforms.gmail` from `~/.hermes/config.yaml` to `~/.hermes/profiles/mail-clean/config.yaml`, and the `GMAIL_*` lines from `~/.hermes/.env` to the `.env` there. Replace the route.
+   Keep or copy the mailbox's `platforms.gmail.channel_overrides` entry in `default` for ordinary mail. That profile chooses the model. Without the entry it may send mail to a different model.
 3. Move the data, before the gateway starts with the new settings. Take the whole folder: next to `gmail.db` there can be two files that belong to it.
 
    ```sh
    mkdir -p ~/.hermes/profiles/mail-clean/plugin-data
    mv ~/.hermes/plugin-data/gmail-platform ~/.hermes/profiles/mail-clean/plugin-data/
    ```
+
+   Without the store, the first start skips mail that arrived during the move. Replacing the new store with the old one later can send a second reply to mail answered in between.
+   `check` reads the mailbox name in each profile's Gmail store and warns if it finds the same mailbox elsewhere.
 
 4. Sign in there (`hermes -p mail-clean auth add ...`). If `default` had a sign-in, remove it: `hermes auth logout gmail-platform:gmail`.
 5. Run `hermes -p mail-clean gmail check` and start the gateway.
@@ -323,14 +328,14 @@ On top of that, the plugin refuses every tool call that `tools` doesn't allow:
           browser_blocked_hosts: [mail.google.com, accounts.google.com]
 ```
 
-`vision_analyze` and `video_analyze` can open any file that Hermes can read. For mail they are held to the mail's own pictures, web addresses and screenshots that `browser_exec` just made. `local_files: [vision_analyze]`
+`vision_analyze` and `video_analyze` can open any file that Hermes can read. For mail they are held to the mail's own pictures, web addresses and screenshots that `browser_exec` just reported (see [SECURITY.md](SECURITY.md)). `local_files: [vision_analyze]`
 under `tools` lifts that for a tool.
 
 `memory` and `skill_manage` are the exception: `no_memory_writes` alone decides about them, whatever `allow` says. Leave the toolsets `memory` and `skills` out of `platform_toolsets.gmail`
 if nobody should have them.
 
-`terminal` runs only the listed commands and Python scripts, one at a time. Anything else a shell would act on, such as pipes, variables and wildcards, is refused. With `request_id_flag` a script gets the same id for all calls of one mail, for
-example to limit paid searches. Approval prompts are answered with no, because nobody is there to approve.
+`terminal` runs only the listed commands and Python scripts, one at a time. In a script path, `$HERMES_HOME` is the home of the profile running that mail.
+Other variables, pipes and wildcards are refused. With `request_id_flag` a script gets the same id for all calls of one mail, for example to limit paid searches. Approval prompts are answered with no, because nobody is there to approve.
 
 ## One reply
 

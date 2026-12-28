@@ -363,7 +363,7 @@ def test_a_hermes_that_cannot_renew_the_sign_in_is_told_from_a_missing_one():
     def request(client, method, url, **options):
         raise sign_ins.Failed("Hermes could not read it (an internal profile-scoping bug on the multiplexed gateway)", "refused")
 
-    with pytest.raises(WrongProfile, match="needs another profile"):
+    with pytest.raises(WrongProfile, match="profile that started"):
         answering(request).profile()
 
 

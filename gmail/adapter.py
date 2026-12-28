@@ -47,7 +47,7 @@ from .errors import Ambiguous, ApiError, AuthFailed, HistoryGone, NotFound, Rate
 from .gmail_api import GmailClient
 from .gmail_parse import Mail, header_list, one, parse, recipients
 from .gmail_push import Subscriber
-from .sign_in import Account
+from .sign_in import Account, WrongProfile
 from .store import MAX_SENDS, Row, Store, StoreError
 
 logger = logging.getLogger(__name__)
@@ -241,14 +241,14 @@ class GmailTransport:
         try:
             if problem := await asyncio.to_thread(launch_profile.problem, self.services):
                 return await self._refuse(problem, retryable=False)
-            await asyncio.to_thread(routes.check, self.settings, self.services)
+            self._routes = await asyncio.to_thread(routes.check, self.settings, self.services)
         except config.ConfigError as exc:
             return await self._refuse(f"Bad Gmail setting: {exc}", retryable=False)
         self._client = GmailClient(self._account("gmail"))
         try:
             profile = await self._call(self._client.profile)
         except ApiError as exc:
-            return await self._refuse(f"Cannot read the mailbox: {exc}", retryable=True)
+            return await self._refuse(f"Cannot read the mailbox: {exc}", retryable=not isinstance(exc, WrongProfile))
         if str(profile.get("emailAddress", "")).lower() != self.settings.address:
             return await self._refuse(
                 "The Gmail sign-in belongs to another mailbox than platforms.gmail.extra.address. Sign in as that mailbox"
@@ -605,7 +605,7 @@ class GmailTransport:
     async def _home(self, row: Row) -> Optional[Path]:
         """The home of the profile that has to run this mail; None when there is no safe one just now."""
         try:
-            return await asyncio.to_thread(routes.home, self.settings, self.services, row.sender)
+            return await asyncio.to_thread(routes.home, self.settings, self.services, row.sender, self._routes, _HOOKED)
         except config.ConfigError as exc:
             logger.error("[gmail] Mail %s cannot run: %s", row.gmail_id, exc)
             return None
@@ -868,7 +868,7 @@ plugin.include(commands)
 
 @plugin.setup
 def _hooks_in_place(ctx: SetupContext) -> None:
-    home, mark = ctx.services.profile_home.resolve(), object()
+    home, mark = ctx.services.profile_home.resolve(), (routes.VERSION, object())
     _HOOKED[home] = mark
     # Hermes may set up the new copy before it cleans up after the old one.
     ctx.on_cleanup(lambda: _HOOKED.pop(home) if _HOOKED.get(home) is mark else None)

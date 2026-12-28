@@ -24,13 +24,13 @@ def mailbox(chat: str) -> str:
     return chat.removesuffix(_CLEAN)
 
 
-def _load(home: Path) -> dict[str, Any]:
+def _load(home: Path, filename: str = "config.yaml") -> dict[str, Any]:
     try:
-        config = YAML(typ="safe").load(home / "config.yaml")
+        config = YAML(typ="safe").load(home / filename)
     except FileNotFoundError:
         return {}
     except (OSError, ValueError, AttributeError, YAMLError) as exc:
-        raise ConfigError(f"cannot read config.yaml of a profile ({type(exc).__name__})") from None
+        raise ConfigError(f"cannot read {filename} of a profile ({type(exc).__name__})") from None
     return config if isinstance(config, dict) else {}
 
 
@@ -39,7 +39,7 @@ def _read(home: Path, key: str) -> dict[str, Any]:
     return section if isinstance(section, dict) else {}
 
 
-def _root(services: Services) -> Path:
+def root_home(services: Services) -> Path:
     """The home of the default profile. Its config.yaml is the one of the gateway."""
     home = services.profile_home
     return home if services.profiles.active == "default" else home.parent.parent
@@ -57,10 +57,27 @@ def multiplexes(services: Services, root: Path) -> bool:
             or isinstance(gateway, dict) and yes(gateway.get("multiplex_profiles")))
 
 
-def _profile(routes: Any, own: str, chat: str, sender: str) -> str:
+def standalone(home: Path) -> bool:
+    value = _read(home, "gateway").get("standalone")
+    return value.strip().lower() in ("1", "true", "yes", "on") if isinstance(value, str) else bool(value)
+
+
+def _routes(services: Services) -> list:
+    """Hermes keeps the routes it started with. A top-level list, even an empty one, wins."""
+    root = root_home(services)
+    if not multiplexes(services, root):
+        return []
+    config = _load(root)
+    found = config.get("profile_routes")
+    if found is None and isinstance(config.get("gateway"), dict):
+        found = config["gateway"].get("profile_routes")
+    return found if isinstance(found, list) else []
+
+
+def _profile(routes: list, own: str, chat: str, sender: str) -> str:
     """The profile Hermes picks for this mail, as gateway/profile_routing.py does."""
     best, found = -1, own
-    for route in routes if isinstance(routes, list) else ():
+    for route in routes:
         if (not isinstance(route, dict) or route.get("platform") != "gmail" or not route.get("enabled", True)
                 or (route.get("bot_profile") or "default") != own or not isinstance(route.get("profile"), str)):
             continue
@@ -73,10 +90,10 @@ def _profile(routes: Any, own: str, chat: str, sender: str) -> str:
     return found
 
 
-def home(settings: Settings, services: Services, sender: str) -> Path:
+def home(settings: Settings, services: Services, sender: str, found: list,
+         hooked: dict[Path, object] | None = None) -> Path:
     """The home of the profile that runs this sender's mail, resolved. ConfigError when that is not the right one."""
-    root, own = _root(services), services.profiles.active
-    found = _read(root, "gateway").get("profile_routes") if multiplexes(services, root) else None
+    root, own = root_home(services), services.profiles.active
     profile = _profile(found, own, chat_id(settings, sender), sender)
     if settings.ignores_rules(sender):
         others = [one for one in _samples(settings) if not settings.ignores_rules(one)]
@@ -96,7 +113,27 @@ def home(settings: Settings, services: Services, sender: str) -> Path:
         # What receives a mail and the hooks that guard its turn would be in two processes.
         raise ConfigError(f"mail for the profile {profile} needs plugins.isolation: in_process there and in the profile"
                           " with the mailbox. With host nobody would get an answer from the agent")
+    # During an update the old hooks can still be loaded after the file has changed. Older hooks
+    # registered a plain object without a version.
+    mark = hooked.get(target.resolve()) if hooked else None
+    loaded = mark[0] if isinstance(mark, tuple) else mark
+    if not _same_version(target) or (mark is not None and loaded != VERSION):
+        raise ConfigError(f"the profile {profile} needs the same version of {PLUGIN} as the mailbox."
+                          f" Run: hermes -p {profile} plugins update {PLUGIN} and restart the gateway")
     return target.resolve()
+
+
+VERSION = _load(Path(__file__).parent, "plugin.yaml").get("version")
+
+
+def _same_version(home: Path) -> bool:
+    """Hermes installs by plugin name. A local copy can also use the source folder's name."""
+    versions = []
+    for name in {PLUGIN, "gmail", Path(__file__).parent.name}:
+        manifest = _load(home / "plugins" / name, "plugin.yaml")
+        if manifest.get("name") == PLUGIN:
+            versions.append(manifest.get("version"))
+    return bool(VERSION) and versions == [VERSION]
 
 
 def _isolated(plugins: dict[str, Any]) -> bool:
@@ -110,7 +147,9 @@ def _samples(settings: Settings) -> list[str]:
             *(one for one in settings.senders if not one.startswith("@") and settings.admits(one))]
 
 
-def check(settings: Settings, services: Services) -> None:
-    """ConfigError when the routes are wrong for anybody the lists admit."""
+def check(settings: Settings, services: Services) -> list:
+    """Return the routes for this connection. ConfigError when they are wrong for anybody the lists admit."""
+    found = _routes(services)
     for sender in _samples(settings):
-        home(settings, services, sender)
+        home(settings, services, sender, found)
+    return found

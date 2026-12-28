@@ -101,7 +101,8 @@ def _terminal(args: Mapping[str, object], rules: ToolRules, request_id: str, her
         script = f"{hermes_home}{script.removeprefix('/HERMES_HOME')}"
     rule = _script_rule(script, rules.scripts, hermes_home) if program == "python3" else None
     if rule is None:
-        allowed = [*sorted(rules.commands), *(f"python3 {rule.path} ..." for rule in rules.scripts)]
+        scripts = (shlex.quote(str(expand_path(rule.path, hermes_home))) for rule in rules.scripts)
+        allowed = [*sorted(rules.commands), *(f"python3 {path} ..." for path in scripts)]
         return f"For email the terminal runs only: {'; '.join(allowed) or 'nothing'}."
     if rule.request_id_flag and not _has_request_id(words[1:], rule.request_id_flag, request_id):
         return f"Run the script with {rule.request_id_flag} {request_id}, exactly once."

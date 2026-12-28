@@ -41,10 +41,11 @@ The mail is framed as untrusted content for the model. That helps, but a model c
   `no_memory_writes` instead.
 - Marks such as `@file:notes.txt`, which Hermes replaces with the file before a turn, are made harmless. So a forwarded mail can't pull in files, folders or pages.
 - **A gap while Hermes loads its plugins again:** in Hermes 1.1.1, a tool call made in that moment runs without asking any plugin, so also without `tools.allow`. It happens when a plugin is installed,
-  enabled or updated while the gateway runs. Stop the gateway first, or do it when no mail is being answered. Hermes also updates plugins by itself once a day:
+  enabled, disabled or updated while the gateway runs. Disabling this plugin during a turn removes its tool rules for the rest of that turn. Stop the gateway first. Hermes also updates plugins by itself once a day:
   `hermes plugins auto-update off` turns that off, in the clean profile too. The toolsets in `platform_toolsets.gmail` hold even then, so list only what mail needs.
 - `vision_analyze` and `video_analyze` read any image or video that Hermes can read, and what they see goes to a model. For mail they open only the pictures of that mail, web addresses, and screenshots that
-  `browser_exec` made in the same turn. `tools.local_files` lifts this for a tool you name.
+  `browser_exec` reported in the same turn. Any picture file that allowed browser code just wrote and named in its output counts as a screenshot, even a copy of a private picture.
+  `tools.local_files` lifts this limit for a tool you name.
 - Hermes may describe a picture before the turn, for a model that can't see. So pictures are left out unless `tools.allow` has `vision_analyze`.
 - Approval prompts are always answered with no.
 - A mail can't run Hermes commands such as `/new`, and with `no_memory_writes` Hermes writes nothing from it into its memory or skills.

@@ -118,13 +118,32 @@ def _overdue(store: Store, settings: config.Settings) -> list[str]:
     return problems
 
 
+def _other_stores(services: Services, address: str) -> list[str]:
+    """A mailbox that moved without its store loses its place in the inbox."""
+    root, profiles = routes.root_home(services), services.profiles
+    notes = []
+    for name in profiles.names:
+        if name == profiles.active:
+            continue
+        home = root if name == "default" else root / "profiles" / name
+        path = home / "plugin-data" / config.PLUGIN / "gmail.db"
+        if not path.is_file() or path.resolve() == store_path(services).resolve():
+            continue
+        try:
+            if open_readonly(path).meta("mailbox") == address:
+                notes.append(f"{name} still has a store for this mailbox. Check the move before starting the gateway.")
+        except StoreError:
+            notes.append(f"Could not check the Gmail store in {name}.")
+    return notes
+
+
 @commands.cli_command("gmail check", "Try the settings, the sign-ins, the subscription and the watch; changes nothing")
 def check(ctx: CliContext, args: Mapping[str, CliValue]) -> CliResult:
     try:
         settings = _settings(ctx.services)
     except config.ConfigError as exc:
         return CliResult(f"PROBLEM: bad setting: {exc}", 1)
-    problems, notes = [], []
+    problems, notes = [], _other_stores(ctx.services, settings.address)
     allow_all = (ctx.services.secrets.get("GMAIL_ALLOW_ALL_USERS") or "").strip().lower()
     if settings.allowed_domains and allow_all not in ("1", "true", "yes", "on"):
         problems.append("allowed_domains needs GMAIL_ALLOW_ALL_USERS=true, which opens only Hermes's own second gate")

@@ -46,7 +46,7 @@ def test_everything_set():
     assert (found.poll_interval, found.max_message_age, found.turn_timeout) == (900, 3600, 120)
     assert found.instructions == "Be brief."
     assert [found.language(text) for text in ("SALUT!", "Hallo", "hello")] == ["ro", "de", "en"]
-    assert found.tools.scripts == (ScriptRule("/srv/hermes/a.py", ""), ScriptRule("/opt/b.py", "--request-id"))
+    assert found.tools.scripts == (ScriptRule("$HERMES_HOME/a.py", ""), ScriptRule("/opt/b.py", "--request-id"))
     assert found.tools.commands == {"date", "date -u"} and found.tools.browser_blocked_hosts == {"shop.example.net"}
 
 

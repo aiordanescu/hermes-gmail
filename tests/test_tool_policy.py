@@ -271,3 +271,16 @@ def test_blocked_hosts(home, code):
 def test_neighbours_of_blocked_hosts(home):
     for host in ("example.net", "other.example.net", "notexample.org", "my-example.org"):
         assert browser(f"goto_url('https://{host}/')", home) is None, host
+
+
+def test_the_script_in_a_refusal_works_in_the_turns_profile(home):
+    from gmail.config import load
+    rules = load({"address": "agent@example.com", "allow_from": ["alice@example.com"],
+                  "tools": {"allow": ["terminal"], "scripts": [{"path": "${HERMES_HOME}/scripts/a file.py"}]}},
+                 home / "profiles/mail").tools
+
+    def run(command):
+        return tool_policy.refusal("terminal", {"command": command}, rules, REQUEST, home, False, lambda path: False)
+
+    hint = run("pwd").partition("runs only: ")[2].partition(" ...")[0]
+    assert "profiles/mail" not in hint and run(hint) is None

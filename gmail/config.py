@@ -209,11 +209,11 @@ class _Section:
             raise self.error(key, "must be true or false")
         return value
 
-    def path(self, key: str, hermes_home: Path) -> Path | None:
+    def path(self, key: str, hermes_home: Path) -> str | None:
         text = self.text(key)
         if text and not expand_path(text, hermes_home).is_absolute():
             raise self.error(key, "must be an absolute path or start with $HERMES_HOME/")
-        return expand_path(text, hermes_home) if text else None
+        return text or None  # expand it in the profile that runs the turn
 
     def items(self, key: str) -> list[Any]:
         value = self.take(key, [])
@@ -285,7 +285,7 @@ def _tools(tools: _Section, hermes_home: Path) -> ToolRules:
         path = entry.path("path", hermes_home)
         if path is None:
             raise entry.error("path", "is missing")
-        scripts.append(ScriptRule(str(path), entry.matching(
+        scripts.append(ScriptRule(path, entry.matching(
             "request_id_flag", re.compile(r"--[a-z][a-z0-9-]+"), "a long option such as --request-id")))
         entry.done()
     commands = [text.strip() if isinstance(text, str) else "" for text in tools.items("commands")]

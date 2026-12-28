@@ -192,13 +192,14 @@ def test_check_of_a_mailbox_in_the_default_profile(ctx, gmail):
     (home / "profiles" / "work").mkdir(parents=True)
     assert cli.check(ctx, {}).text.count("another profile") == 0
     (home / "profiles" / "work" / "config.yaml").write_text("{}")
+    ctx.services.profiles.names = ("default", "work")
     result = cli.check(ctx, {})  # Hermes may switch it on at the next start
-    assert result.status == 0 and "NOTE: There is another profile" in result.text
+    assert result.status == 0 and "NOTE: There is another profile" in result.text and "web server" in result.text
     (home / "config.yaml").write_text("gateway: {multiplex_profiles: true}")
     result = cli.check(ctx, {})
     assert result.status == 1 and "PROBLEM: Hermes up to 1.1.2 cannot renew" in result.text and "NOTE: There is another" not in result.text
     ctx.services.profiles.active, ctx.services.profile_home = "work", home / "profiles" / "work"
-    assert "another profile" not in cli.check(ctx, {}).text
+    assert "hermes -p default gateway" in cli.check(ctx, {}).text
     (home / "config.yaml").write_text("[")
     assert "cannot read config.yaml" in cli.check(ctx, {}).text
 
@@ -224,3 +225,57 @@ def test_resync(ctx, hours, code, noted):
     assert cli.resync(ctx, {"hours": hours}).status == 1  # no store
     made = store(ctx)
     assert (cli.resync(ctx, {"hours": hours}).status, made.meta("resync")) == (code, noted)
+
+
+def test_check_warns_about_a_named_launch_and_refuses_standalone(ctx):
+    from gmail import cli
+    home = ctx.services.profile_home / "profiles" / "mail"
+    home.mkdir(parents=True)
+    ctx.services.profiles.active, ctx.services.profile_home = "mail", home
+    result = cli.check(ctx, {})
+    assert result.status == 0 and "NOTE: " in result.text and "hermes -p default gateway" in result.text
+    (home / "config.yaml").write_text("gateway: {standalone: true}")
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "standalone" in result.text
+
+
+@pytest.mark.parametrize("previous, current", [("default", "mail"), ("mail", "default"), ("mail", "clean")])
+def test_check_finds_the_same_mailbox_in_another_store(ctx, previous, current):
+    from gmail import cli
+    from gmail.store import Store
+    root = ctx.services.profile_home
+    homes = {"default": root, "mail": root / "profiles/mail", "clean": root / "profiles/clean"}
+    ctx.services.profiles.active, ctx.services.profiles.names = current, tuple(homes)
+    ctx.services.profile_home = homes[current]
+    ctx.services.data_dir = homes[current] / "plugin-data/gmail-platform"
+    old = Store(homes[previous] / "plugin-data/gmail-platform/gmail.db")
+    old.bind("agent@example.com")
+    other = next(home for home in homes.values() if home not in (homes[current], homes[previous]))
+    Store(other / "plugin-data/gmail-platform/gmail.db").bind("other@example.com")
+    for new in (False, True):
+        if new:
+            store(ctx)
+        result = cli.check(ctx, {})
+        assert result.status == 0 and result.text.count("still has a store for this mailbox") == 1
+        assert f"NOTE: {previous} still has a store" in result.text
+
+
+def test_check_reads_the_current_top_level_routes(ctx):
+    from gmail import cli
+    root = ctx.services.profile_home
+    ctx.services.profile_home = root / "profiles/mail"
+    ctx.services.profiles.active = "mail"
+    ctx.services.extra["ignore_rules"] = True
+    (root / "plugins/gmail").mkdir(parents=True)
+    (root / "plugins/gmail/plugin.yaml").write_text("name: gmail-platform\nversion: 2.0.0\n")
+    route = {"platform": "gmail", "bot_profile": "mail", "profile": "default", "chat_id": "agent@example.com/clean"}
+    config = {"plugins": {"enabled": ["gmail-platform"]}, "gateway": {"multiplex_profiles": True, "profile_routes": [route]}}
+    for top, status in [(None, 0), ([], 1), ([route], 0)]:
+        (root / "config.yaml").write_text(json.dumps(config | {"profile_routes": top}))
+        assert cli.check(ctx, {}).status == status
+
+
+def test_check_warns_even_if_the_second_profile_has_no_config_file(ctx):
+    from gmail import cli
+    ctx.services.profiles.names = ("default", "other")
+    assert "web server" in cli.check(ctx, {}).text

@@ -375,8 +375,8 @@ OWN = {"mailbox": "mail", "routes": [CLEAN_ROUTE], "extra": {"senders": {BOB: {"
     (dict(extra={"address": "other@example.com"}), "another mailbox"),
     (dict(env={"GATEWAY_PROXY_URL": "http://127.0.0.1:9"}), "proxy mode"),
     (dict(extra={"ignore_rules": True}), "gateway.profile_routes"),
-    (dict(clean={}), "cannot renew a sign-in of the default profile"),  # the mailbox is in the default profile
-    (dict(clean={}, config={"gateway": {}}), "cannot renew a sign-in of the default profile"),  # Hermes sets it by itself
+    (dict(clean={}), "cannot renew a sign-in of the profile that started"),  # the mailbox is in the default profile
+    (dict(clean={}, config={"gateway": {}}), "cannot renew a sign-in of the profile that started"),  # Hermes sets it by itself
     (dict(**OWN, clean={"plugins": {}}), "does not have the plugin"),
     (dict(**OWN, clean={"plugins": {"enabled": ["gmail-platform"], "isolation": "host"}}), "plugins.isolation"),
     (dict(OWN, routes=[{**CLEAN_ROUTE, "chat_id": None}], clean={}), "needs a clean profile"),
@@ -974,3 +974,45 @@ def test_two_profiles(gmail, model, gateway, layout):
     assert '"output": "only-for-bob"' in answers["own"] and '"output": "tool-output-7"' in answers["clean"]
     assert "terminal runs only" in answers["general"] and "terminal runs only" in answers["alien"]
     assert len(gmail.sent()) == 11
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_scripts_use_the_home_of_the_turn(gmail, gateway, layout):
+    mailbox, ordinary, routes = LAYOUTS[layout]
+    script = "$HERMES_HOME/scripts/hello.py"
+    gw = gateway(start=False, clean={}, mailbox=mailbox, routes=routes, extra={
+        "senders": {BOB: {"ignore_rules": True}}, "tools": {"allow": ["terminal"], "scripts": [{"path": script}]}})
+    # The terminal's python3 may be a different version. Don't give it this interpreter's standard library.
+    gw.env["PYTHONPATH"] = os.pathsep.join(p for p in gw.env["PYTHONPATH"].split(os.pathsep)
+                                         if not p.startswith(sys.base_prefix + os.sep))
+    for profile, home in gw.homes.items():
+        (home / "scripts").mkdir(exist_ok=True)
+        (home / "scripts" / "hello.py").write_text(f"print('hello from {profile}')")
+    gw.start()
+    alice, bob = [gmail.deliver(sender=sender, text=f"[[run python3 {script}]]") for sender in (ALICE, BOB)]
+    finished(gw, alice, bob)
+    assert f"hello from {ordinary}" in only_reply(gmail, alice).text
+    assert "hello from mail-clean" in only_reply(gmail, bob).text
+
+
+def test_routes_stay_until_restart(gmail, gateway):
+    mailbox, _, routes = LAYOUTS["ordinary mail in the default profile"]
+    gw = gateway(clean={}, mailbox=mailbox, routes=routes)
+    config = json.loads((gw.root / "config.yaml").read_text())
+    config["gateway"]["profile_routes"] = []
+    write_config(gw.root, config)
+    mail = gmail.deliver(text="[[say still here]]")
+    finished(gw, mail)
+    assert only_reply(gmail, mail).text.strip() == "still here"
+
+
+def test_top_level_routes_win(gmail, gateway):
+    mailbox, _, routes = LAYOUTS["ordinary mail in the default profile"]
+    gw = gateway(start=False, clean={}, mailbox=mailbox)
+    config = json.loads((gw.root / "config.yaml").read_text())
+    config["profile_routes"] = routes
+    write_config(gw.root, config)
+    gw.start()
+    mail = gmail.deliver(text="[[say routed]]")
+    finished(gw, mail)
+    assert only_reply(gmail, mail).text.strip() == "routed"
