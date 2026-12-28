@@ -28,7 +28,7 @@ No filter makes a model immune to what it reads. [SECURITY.md](SECURITY.md) says
 - **Seconds, not minutes**: Gmail wakes the gateway through Pub/Sub. Polling works too.
 - **Tables and links that read well on a phone**, with a plain-text version of the same answer.
 
-It uses the Gmail API and the Hermes plugin SDK (`hermes_sdk`), so it needs Hermes 1.1.0 or later. Tested against Hermes 1.1.1 on Python 3.14.
+It uses the Gmail API and the Hermes plugin SDK (`hermes_sdk`), so it needs Hermes 1.1.0 or later. Tested against Hermes 1.1.0, 1.1.1 and 1.1.2 on Python 3.14.
 
 ## Set up
 
@@ -375,7 +375,8 @@ When Gmail refuses the account as a whole, for example because the sign-in was r
   stored until the turn is over.
 - **Hermes keeps the conversations.** Like those of every channel they are in its session database, `state.db` of the profile that ran the mail: the text of the mail, the answer and the tool calls, also with
   `no_memory_writes`. Its log has the subject and the first words of every mail.
-- **Outside its own data** it reads `config.yaml` in `default`, in the mailbox profile and in each profile that runs mail. It also reads the scripts you name in `tools.scripts`.
+- **Outside its own data** it reads `config.yaml` in `default`, in the mailbox profile and in each profile that runs mail. It also reads the scripts you name in `tools.scripts`,
+  and a picture the agent wants to open, to see whether it is one from the mail.
   `gmail check` reads the plugin's `plugin.yaml` in routed profiles to compare versions and checks other profiles' Gmail stores (`gmail.db`) for the same mailbox.
 - **Cost.** Every approved mail is at least one agent turn on your model. The Gmail API is free within its quota. Pub/Sub has a free monthly allowance, which one mailbox should stay far below;
   see [Google's prices](https://cloud.google.com/pubsub/pricing).

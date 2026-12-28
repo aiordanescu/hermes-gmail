@@ -25,6 +25,13 @@ jobs:
 
   gateway:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {hermes: 1.1.0, commit: 064c0c9df2d1df27a813b5978bcd11fd757dcb2d}
+          - {hermes: 1.1.1, commit: 4f19896848cf7d09d934ec99c12f1c2e6c7de6ec}
+          - {hermes: 1.1.2, commit: d8778557d325ba4ad5c7da02ec9717c7e7b72e66}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,7 +39,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: NousResearch/hermes-agent
-          ref: 4f19896848cf7d09d934ec99c12f1c2e6c7de6ec  # 1.1.1
+          ref: ${{ matrix.commit }}
           path: hermes
       - uses: astral-sh/setup-uv@v6
         with:
