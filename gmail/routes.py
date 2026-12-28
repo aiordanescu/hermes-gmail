@@ -1,10 +1,11 @@
 """Which profile runs a sender's mail. A sender with ``ignore_rules`` writes in a chat of their own,
-``<mailbox>/clean``, and one ``gateway.profile_routes`` entry sends that chat to a clean profile.
+``<mailbox>/clean``. ``gateway.profile_routes`` has to send the two chats of the mailbox to two profiles. A chat without
+a route runs in the profile that has the mailbox.
 
 hermes_sdk has no way to ask for the routes or for another profile's plugins, so both are read from the config files."""
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from hermes_sdk import Services
 from ruamel.yaml import YAML, YAMLError
@@ -23,19 +24,41 @@ def mailbox(chat: str) -> str:
     return chat.removesuffix(_CLEAN)
 
 
-def _read(home: Path, key: str) -> dict[str, Any]:
+def _load(home: Path) -> dict[str, Any]:
     try:
-        section = (YAML(typ="safe").load(home / "config.yaml") or {}).get(key)
+        config = YAML(typ="safe").load(home / "config.yaml")
     except FileNotFoundError:
         return {}
     except (OSError, ValueError, AttributeError, YAMLError) as exc:
         raise ConfigError(f"cannot read config.yaml of a profile ({type(exc).__name__})") from None
+    return config if isinstance(config, dict) else {}
+
+
+def _read(home: Path, key: str) -> dict[str, Any]:
+    section = _load(home).get(key)
     return section if isinstance(section, dict) else {}
 
 
-def _profile(gateway: dict[str, Any], own: str, chat: str, sender: str) -> str:
+def _root(services: Services) -> Path:
+    """The home of the default profile. Its config.yaml is the one of the gateway."""
+    home = services.profile_home
+    return home if services.profiles.active == "default" else home.parent.parent
+
+
+def multiplexes(services: Services, root: Path) -> bool:
+    """Whether one gateway serves several profiles. Hermes switches that on by itself when there is a second profile,
+    and writes it into config.yaml before it connects anything."""
+    def yes(value: Any) -> bool:
+        return value is True or str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+    config = _load(root)
+    gateway = config.get("gateway")
+    return (yes(services.secrets.get("GATEWAY_MULTIPLEX_PROFILES")) or yes(config.get("multiplex_profiles"))
+            or isinstance(gateway, dict) and yes(gateway.get("multiplex_profiles")))
+
+
+def _profile(routes: Any, own: str, chat: str, sender: str) -> str:
     """The profile Hermes picks for this mail, as gateway/profile_routing.py does."""
-    routes = gateway.get("profile_routes") if gateway.get("multiplex_profiles") else None
     best, found = -1, own
     for route in routes if isinstance(routes, list) else ():
         if (not isinstance(route, dict) or route.get("platform") != "gmail" or not route.get("enabled", True)
@@ -52,38 +75,42 @@ def _profile(gateway: dict[str, Any], own: str, chat: str, sender: str) -> str:
 
 def home(settings: Settings, services: Services, sender: str) -> Path:
     """The home of the profile that runs this sender's mail, resolved. ConfigError when that is not the right one."""
-    own_home, own = services.profile_home, services.profiles.active
-    root = own_home if own == "default" else own_home.parent.parent
-    clean = settings.ignores_rules(sender)
-    profile = _profile(_read(root, "gateway"), own, chat_id(settings, sender), sender)
-    if not clean:
-        if profile != own:
+    root, own = _root(services), services.profiles.active
+    found = _read(root, "gateway").get("profile_routes") if multiplexes(services, root) else None
+    profile = _profile(found, own, chat_id(settings, sender), sender)
+    if settings.ignores_rules(sender):
+        others = [one for one in _samples(settings) if not settings.ignores_rules(one)]
+        if profile in {_profile(found, own, settings.address, one) for one in [sender, *others]}:
             raise ConfigError(
-                "a gateway.profile_routes entry sends mail of senders without ignore_rules to another profile")
-        return own_home.resolve()
+                "ignore_rules needs a clean profile, one that runs no other mail, and a gateway.profile_routes entry for the"
+                " chat <address of the mailbox>/clean. README: Several profiles")
     if profile == own:
-        raise ConfigError(
-            "ignore_rules needs a clean profile. Set gateway.multiplex_profiles: true and add to"
-            ' gateway.profile_routes: {name: gmail-clean, platform: gmail, chat_id: "<address of the mailbox>/clean",'
-            " profile: <the clean profile>}")
+        return services.profile_home.resolve()
     target = root if profile == "default" else root / "profiles" / profile
     plugins = _read(target, "plugins")
     names = {PLUGIN, Path(__file__).parent.name}
     if not names & set(plugins.get("enabled") or ()) or names & set(plugins.get("disabled") or ()):
-        raise ConfigError(
-            f"the profile that runs mail of senders with ignore_rules does not have the plugin {PLUGIN} enabled")
+        raise ConfigError(f"a gateway.profile_routes entry sends mail to the profile {profile}, which does not have the"
+                          f" plugin {PLUGIN} enabled")
+    if _isolated(plugins) or _isolated(_read(services.profile_home, "plugins")):
+        # What receives a mail and the hooks that guard its turn would be in two processes.
+        raise ConfigError(f"mail for the profile {profile} needs plugins.isolation: in_process there and in the profile"
+                          " with the mailbox. With host nobody would get an answer from the agent")
     return target.resolve()
 
 
-def problem(settings: Settings, services: Services) -> Optional[str]:
-    """What is wrong with the routes for anybody the lists admit."""
-    try:
-        for sender in [*settings.allow_from, *(f"anybody@{domain}" for domain in settings.allowed_domains)]:
-            home(settings, services, sender)
-        # An exact entry may differ from its domain.
-        for sender in settings.senders:
-            if not sender.startswith("@") and settings.admits(sender):
-                home(settings, services, sender)
-    except ConfigError as exc:
-        return str(exc)
-    return None
+def _isolated(plugins: dict[str, Any]) -> bool:
+    return str(plugins.get("isolation") or "").strip().lower() == "host"
+
+
+def _samples(settings: Settings) -> list[str]:
+    """Somebody for every entry of the lists."""
+    return [*settings.allow_from, *(f"anybody@{domain}" for domain in settings.allowed_domains),
+            # An exact entry may differ from its domain.
+            *(one for one in settings.senders if not one.startswith("@") and settings.admits(one))]
+
+
+def check(settings: Settings, services: Services) -> None:
+    """ConfigError when the routes are wrong for anybody the lists admit."""
+    for sender in _samples(settings):
+        home(settings, services, sender)

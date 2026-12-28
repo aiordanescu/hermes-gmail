@@ -6,6 +6,7 @@ Hermes sends every request, see sign_in.py. What a failure means for a send is i
 import base64
 import binascii
 import json
+import logging
 import random
 import threading
 import time
@@ -17,6 +18,8 @@ from .errors import Ambiguous, ApiError, AuthFailed, HistoryGone, NotFound, Rate
 
 if TYPE_CHECKING:
     from .sign_in import Account
+
+logger = logging.getLogger(__name__)
 
 BASE_URL = "https://gmail.googleapis.com/gmail/v1/users/me"
 REPLY_ID_HEADER = "X-Hermes-Reply-Id"
@@ -104,25 +107,27 @@ class GmailClient:
 
     def find_reply(self, thread_id: str, reply_id: str, since: float) -> dict[str, Any] | None:
         """Our sent mail with this reply id. Looks through the whole thread, then through all mail sent since ``since``:
-        Gmail begins a new thread when one is full or gone."""
-        query = {"format": "metadata", "metadataHeaders": REPLY_ID_HEADER}
+        Gmail begins a new thread when one is full or gone. Then through the thread once more, because the mail may have
+        shown up meanwhile, and after this it is sent again."""
+        return self._in_thread(thread_id, reply_id) or self._in_sent(reply_id, since) or self._in_thread(
+            thread_id, reply_id)
+
+    def _in_thread(self, thread_id: str, reply_id: str) -> dict[str, Any] | None:
         try:
-            thread = self._read(f"/threads/{quote(thread_id, safe='')}",
-                                query | {"fields": f"messages({_METADATA_FIELDS})"})
+            thread = self._read(f"/threads/{quote(thread_id, safe='')}", {
+                "format": "metadata", "metadataHeaders": REPLY_ID_HEADER, "fields": f"messages({_METADATA_FIELDS})"})
         except NotFound:
-            thread = {}
-        for message in thread.get("messages", []):
-            if _is_reply(message, reply_id):
-                return message
+            return None
+        return next((message for message in thread.get("messages", []) if _is_reply(message, reply_id)), None)
+
+    def _in_sent(self, reply_id: str, since: float) -> dict[str, Any] | None:
+        query = {"format": "metadata", "metadataHeaders": REPLY_ID_HEADER, "fields": _METADATA_FIELDS}
         listing = {"labelIds": "SENT", "maxResults": "50"}
         while True:
             answer = self._read("/messages", listing)
             for sent in answer.get("messages", []):  # newest first
-                if sent["threadId"] == thread_id:
-                    continue
                 try:
-                    message = self._read(f"/messages/{quote(sent['id'], safe='')}",
-                                         query | {"fields": _METADATA_FIELDS})
+                    message = self._read(f"/messages/{quote(sent['id'], safe='')}", query)
                 except NotFound:  # deleted in between
                     continue
                 if _is_reply(message, reply_id):
@@ -150,7 +155,15 @@ class GmailClient:
         self._check_mailbox(anew=True)
         if self._closed.is_set():
             raise Unreachable(0, "too_late")
-        return self._call("/messages/send", {}, body, self.CALL_SECONDS)
+        answer = self._call("/messages/send", {}, body, self.CALL_SECONDS)
+        try:
+            self._check_mailbox()
+        except ApiError as exc:
+            # When Google refuses the token, Hermes sends once more with the sign-in it has by then.
+            if exc.reason == "other_mailbox":
+                logger.error("[gmail] Somebody signed in to another mailbox while a reply went out. It may have been sent"
+                             " from there")
+        return answer
 
     # -- HTTP ---------------------------------------------------------------
 

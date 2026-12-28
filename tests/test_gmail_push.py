@@ -202,6 +202,58 @@ def test_stop_before_and_right_after_the_start(pubsub, make):
     assert quick.states[-1] == "stopped" and not quick._thread.is_alive()
 
 
+def test_nothing_is_read_after_stop_when_a_long_wait_fails(google, pubsub, subscriber, monkeypatch):
+    """Another pull would take messages away from whoever pulls next."""
+    monkeypatch.setattr(Subscriber, "HELD_SECONDS", 0)
+    subscriber.start()
+    wait_for(lambda: pubsub.open)
+    subscriber.stop()
+    pulls = pubsub.pulls
+    pubsub.drop()
+    subscriber._thread.join(5)
+    assert not subscriber._thread.is_alive() and pubsub.pulls == pulls
+
+
+# -- The right subscription ------------------------------------------------------
+
+
+def test_nothing_is_read_from_a_subscription_of_another_topic(pubsub, subscriber, monkeypatch, caplog):
+    monkeypatch.setattr(Subscriber, "BROKEN_RETRY_SECONDS", 0.1)
+    right, pubsub.topic = pubsub.topic, "projects/example-project/topics/other"
+    ack_id = pubsub.publish()
+    subscriber.start()
+    wait_for(lambda: "wrong_topic" in subscriber.states)
+    time.sleep(0.5)
+    assert pubsub.pulls == 0 and pubsub.acked == [] and subscriber.states == ["connecting", "wrong_topic"]
+    assert "another topic than watch_topic" in caplog.text
+    pubsub.topic = right
+    wait_for(lambda: ack_id in pubsub.acked)
+    assert subscriber.states[-1] == "streaming"
+
+
+def test_a_sign_in_that_may_only_pull_still_works(pubsub, subscriber, caplog):
+    pubsub.viewer = False
+    pubsub.publish()
+    subscriber.start()
+    wait_for(lambda: subscriber.wakes and pubsub.waited)
+    assert subscriber.states == ["connecting", "streaming_unchecked"]
+    assert caplog.text.count("not compared with watch_topic") == 1
+
+
+def test_two_mailboxes_on_one_subscription(pubsub, make, monkeypatch, caplog):
+    monkeypatch.setattr(Subscriber, "TAKEN_SECONDS", 0.5)
+    first, second = make(), make()
+    first.start()
+    wait_for(lambda: pubsub.open)
+    second.start()
+    wait_for(lambda: second.states == ["connecting", "in_use"])
+    time.sleep(0.5)
+    assert pubsub.most_open == 1 and caplog.text.count("another mailbox in this gateway") == 1
+    first.stop()
+    pubsub.drop()
+    wait_for(lambda: second.states[-1] == "streaming")
+
+
 # -- Trouble -------------------------------------------------------------------
 
 
@@ -305,8 +357,8 @@ def test_the_check_of_the_subscription(pubsub, account, hermes):
     assert subscription_problem(account, SETTINGS) == ""
     pubsub.topic = "projects/example-project/topics/other"
     assert subscription_problem(account, SETTINGS) == "wrong_topic"
-    pubsub.fail(403)
-    assert subscription_problem(account, SETTINGS) == "permission_denied"
+    pubsub.viewer = False  # it may pull and acknowledge, which is all that the role Pub/Sub Subscriber gives
+    assert subscription_problem(account, SETTINGS) == "streaming_unchecked"
     pubsub.fail(503)
     assert subscription_problem(account, SETTINGS) == "unreachable"
     hermes.sign_out("pubsub")

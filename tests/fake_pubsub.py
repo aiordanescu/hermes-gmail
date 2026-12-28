@@ -12,6 +12,7 @@ class FakePubSub:
     def __init__(self, google, topic: str = "projects/example-project/topics/mail", *, hold: float = 60,
                  lease: float = 1):
         self.topic, self.hold, self.lease = topic, hold, lease
+        self.viewer = True  # whether this sign-in may look at the settings of the subscription
         self.acked: list[str] = []
         self.pulls = 0  # every pull so far
         self.waited = 0  # those that were willing to wait
@@ -52,6 +53,8 @@ class FakePubSub:
         if self._refuse_with:
             raise _Refused(*self._refuse_with)
         if method == "GET" and not verb:
+            if not self.viewer:
+                raise _Refused(403, "PERMISSION_DENIED")
             return {"name": path.removeprefix("/v1/"), "topic": self.topic}
         if verb == "acknowledge":
             with self._changed:

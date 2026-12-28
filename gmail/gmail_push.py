@@ -13,8 +13,9 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+from . import launch_profile
 from .errors import Ambiguous, ApiError, AuthFailed, NotFound, RateLimited, Unreachable, refusal
-from .sign_in import SignInNeeded
+from .sign_in import SignInNeeded, WrongProfile
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -24,8 +25,23 @@ logger = logging.getLogger(__name__)
 
 BASE_URL = "https://pubsub.googleapis.com/v1/"
 CALL_SECONDS = 10.0
-# States that somebody has to act on. The others are connecting, streaming, reconnecting and stopped.
-BROKEN = frozenset({"bad_credentials", "permission_denied", "not_found", "bad_request"})
+# States that somebody has to act on, and what is wrong. The others are connecting, streaming, reconnecting and stopped.
+BROKEN = {
+    "bad_credentials": "there is no working sign-in for pubsub",
+    "wrong_profile": launch_profile.ADVICE,
+    "permission_denied": "the sign-in for pubsub may not read messages of the subscription",
+    "not_found": "the subscription does not exist",
+    "bad_request": "Google does not accept the request",
+    "wrong_topic": "the subscription belongs to another topic than watch_topic, so nothing is read from it",
+    "in_use": "another mailbox in this gateway reads the same subscription. Give each mailbox its own topic and subscription"}
+# Streaming too, but without the right to look at the subscription nobody can say whether it is the right one.
+UNCHECKED = "streaming_unchecked"
+UNCHECKED_NOTE = ("The sign-in for pubsub may read messages of the subscription but not look at its settings, so its topic was"
+                  " not compared with watch_topic. The role Pub/Sub Viewer on the subscription allows that")
+
+
+class WrongTopic(ApiError):
+    """Its messages are somebody else's."""
 
 
 def _ask(account: "Account", settings: "Settings", verb: str = "", body: dict[str, Any] | None = None,
@@ -42,6 +58,10 @@ def _ask(account: "Account", settings: "Settings", verb: str = "", body: dict[st
 
 def _broken_state(exc: Exception) -> str:
     """The state for an error that waiting does not cure, or "" for one that passes."""
+    if isinstance(exc, WrongTopic):
+        return "wrong_topic"
+    if isinstance(exc, WrongProfile):
+        return "wrong_profile"
     if isinstance(exc, AuthFailed):
         return "permission_denied" if exc.status else "bad_credentials"
     if isinstance(exc, NotFound):
@@ -50,14 +70,27 @@ def _broken_state(exc: Exception) -> str:
     return "" if passes else "bad_request"
 
 
-def subscription_problem(account: "Account", settings: "Settings") -> str:
-    """For ``check``: why the subscription cannot work, as a state name, ``wrong_topic`` or ``unreachable``; "" when it
-    is fine. ``permission_denied`` may only mean that this sign-in can read messages but not look at the settings."""
+def _compare_topic(account: "Account", settings: "Settings") -> bool:
+    """WrongTopic when the subscription belongs to another topic. False when this sign-in may not look at that, which is
+    a right of its own: the role Pub/Sub Subscriber does not have it."""
     try:
         found = _ask(account, settings)
+    except AuthFailed as exc:
+        if exc.status != 403:
+            raise
+        return False
+    if found.get("topic") != settings.watch_topic:
+        raise WrongTopic(0, "wrong_topic")
+    return True
+
+
+def subscription_problem(account: "Account", settings: "Settings") -> str:
+    """For ``check``: why the subscription cannot work, as one of ``BROKEN`` or ``unreachable``; ``UNCHECKED`` when this
+    sign-in cannot tell, "" when it is fine."""
+    try:
+        return "" if _compare_topic(account, settings) else UNCHECKED
     except ApiError as exc:
         return _broken_state(exc) or "unreachable"
-    return "" if found.get("topic") == settings.watch_topic else "wrong_topic"
 
 
 class Subscriber:
@@ -77,6 +110,8 @@ class Subscriber:
     HELD_SECONDS = 20  # a pull that waited this long did its work, however it ended
     EMPTY_SECONDS = 10  # the least time between two pulls that bring nothing
     STOP_SECONDS = 0.5
+    # An earlier subscriber of this mailbox lets go when its last pull ends. Whoever holds on for longer is another one.
+    TAKEN_SECONDS = PULL_SECONDS + 3 * CALL_SECONDS
 
     def __init__(self, account: "Account", settings: "Settings", on_wake: Callable[[], None],
                  on_state: Callable[[str], None], pulls: dict[str, threading.Lock] | None = None):
@@ -99,9 +134,12 @@ class Subscriber:
 
     def _run(self) -> None:
         self._report("connecting")
+        began = time.monotonic()
         while not self._pulling.acquire(timeout=0.2):  # an earlier subscriber still has a pull out
             if self._stopping.is_set():
                 return
+            if self._state == "connecting" and time.monotonic() - began > self.TAKEN_SECONDS:
+                self._trouble("in_use")
         try:
             self._keep_listening()
         finally:
@@ -116,9 +154,10 @@ class Subscriber:
                 self._listen()
             except Exception as exc:
                 broken = _broken_state(exc)
-                logger.log(logging.ERROR if broken and broken != self._state else logging.DEBUG,
-                           "[gmail] Push does not work (%s). Mail is still found by polling.%s", broken or
-                           type(exc).__name__, f" {exc}" if isinstance(exc, SignInNeeded) else "")
+                if broken and broken != self._state and not self._stopping.is_set():
+                    self._trouble(broken, exc)
+                else:
+                    logger.debug("[gmail] Push does not work (%s)", broken or type(exc).__name__)
             if self._stopping.is_set():
                 break
             if self._lived:
@@ -129,10 +168,18 @@ class Subscriber:
                                 self.BROKEN_RETRY_SECONDS if broken else pause * random.uniform(0.75, 1.25))
             pause = min(pause * 2, most)
 
+    def _trouble(self, state: str, exc: Exception | None = None) -> None:
+        logger.error("[gmail] Push does not work (%s): %s. Mail is still found by polling.", state,
+                     exc if isinstance(exc, SignInNeeded) else BROKEN[state])
+        self._report(state)
+
     def _listen(self) -> None:
         """Pull until something goes wrong or :meth:`stop` ends it."""
+        compared = _compare_topic(self._account, self._settings)  # what we pull is gone for everybody else
         self._pull(wait=False)  # answered at once, so it shows whether the subscription can be read
-        self._report("streaming")
+        if not compared and self._state != UNCHECKED:
+            logger.warning("[gmail] %s", UNCHECKED_NOTE)
+        self._report("streaming" if compared else UNCHECKED)
         while not self._stopping.is_set():
             began = time.monotonic()
             try:
@@ -148,6 +195,8 @@ class Subscriber:
 
     def _pull(self, *, wait: bool) -> bool:
         """Whether there was a notification. After :meth:`stop` it is left for whoever pulls next."""
+        if self._stopping.is_set():
+            return False
         body: dict[str, Any] = {"maxMessages": 100} | ({} if wait else {"returnImmediately": True})
         answer = _ask(self._account, self._settings, ":pull", body, self.PULL_SECONDS if wait else CALL_SECONDS)
         ids = [message["ackId"] for message in answer.get("receivedMessages", [])]

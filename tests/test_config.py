@@ -164,7 +164,7 @@ def test_settings_of_hermes_are_ignored():
     {"tools": {"scripts": [{"path": "$HOME/a.py"}]}}, {"tools": {"scripts": [{"path": "$HERMES_HOMES/a.py"}]}},
     {"tools": {"scripts": ["/a.py"]}}, {"tools": {"scripts": [{}]}}, {"tools": {"scripts": [{"path": "a.py"}]}},
     {"tools": {"scripts": [{"path": "/a.py", "request_id_flag": "-r"}]}},
-    {"tools": {"browser_blocked_hosts": ["*.example.net"]}}])
+    {"tools": {"browser_blocked_hosts": ["*.example.net"]}}, {"tools": {"local_files": ["terminal"]}}])
 def test_bad_values_are_refused(extra):
     problem(**extra)
 

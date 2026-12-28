@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from contextvars import copy_context
 from typing import TYPE_CHECKING, Any
 
+from . import launch_profile
 from .config import sign_in_command
 from .errors import Ambiguous, ApiError, AuthFailed, Unreachable
 
@@ -26,6 +27,16 @@ class SignInNeeded(AuthFailed):
 
     def __str__(self) -> str:
         return f"Hermes has no working sign-in for this. Run: {self.command}"
+
+
+class WrongProfile(AuthFailed):
+    """This Hermes cannot renew a sign-in of this profile. Signing in again would not help."""
+
+    def __init__(self):
+        super().__init__(0, "wrong_profile")
+
+    def __str__(self) -> str:
+        return launch_profile.ADVICE
 
 
 class Account:
@@ -74,6 +85,8 @@ class Account:
     def _error(self, exc: Exception, otherwise: type[ApiError]) -> ApiError:
         """``OAuthError`` goes by its ``reason``, so that this module also works where hermes_sdk is not installed.
         Hermes writes its text for people and keeps secrets out of it. Of any other error only the type is passed on."""
+        if launch_profile.is_it(str(exc)):
+            return WrongProfile()
         reason = getattr(exc, "reason", "")
         words = " ".join(str(exc).split())[:200] if reason in ("refused", "failed") else type(exc).__name__
         if reason == "sign_in_required":

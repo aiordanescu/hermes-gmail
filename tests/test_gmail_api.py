@@ -11,7 +11,7 @@ import sign_ins
 from fake_gmail import FakeGmail
 from gmail.errors import Ambiguous, ApiError, AuthFailed, HistoryGone, MAX_RETRY_AFTER, NotFound, RateLimited, Unreachable
 from gmail.gmail_api import GmailClient
-from gmail.sign_in import Account, SignInNeeded
+from gmail.sign_in import Account, SignInNeeded, WrongProfile
 
 REPLY = (b"From: agent@example.com\r\nTo: alice@example.com\r\nSubject: Re: Hello\r\nMessage-ID: <ours@example.com>\r\n"
          b"In-Reply-To: <mail-1@example.com>\r\nX-Hermes-Reply-Id: %s\r\n\r\nAn answer")
@@ -319,6 +319,22 @@ def test_a_sign_in_that_ends_between_the_look_and_the_send(gmail, client):
     assert gmail.sent() == [] and gmail.paths("POST") == ["/messages/send", "/token"]
 
 
+def test_a_send_that_went_out_from_another_mailbox_is_reported(gmail, client, hermes, caplog):
+    """Hermes sends once more after a 401, with the sign-in it has by then."""
+    _, go = send(gmail, client)
+    go()
+    assert not caplog.records
+
+    def look(call):
+        if call.path == "/messages/send":
+            gmail.on_call = lambda call: None
+            gmail.expire_access()
+            gmail.address = "other@example.com"
+            hermes.sign_in(refresh_token="refresh-1")
+    gmail.on_call = look
+    assert go()["id"] and "another mailbox while a reply went out" in caplog.text and "example.com" not in caplog.text
+
+
 @pytest.mark.parametrize("answer", [b"", b'{"id"', b"html", b"\xff"])
 def test_an_answer_that_cannot_be_read_may_still_mean_sent(answer):
     def request(client, method, url, **options):
@@ -341,6 +357,14 @@ def test_what_hermes_says_during_a_send(reason, kind):
         answering(request).send(b"x", "t")
     assert type(error.value) is kind and "private" not in str(error.value)
     assert ("What Hermes says" in str(error.value)) is (reason in ("failed", "refused"))
+
+
+def test_a_hermes_that_cannot_renew_the_sign_in_is_told_from_a_missing_one():
+    def request(client, method, url, **options):
+        raise sign_ins.Failed("Hermes could not read it (an internal profile-scoping bug on the multiplexed gateway)", "refused")
+
+    with pytest.raises(WrongProfile, match="needs another profile"):
+        answering(request).profile()
 
 
 # -- Whose sign-in it is --------------------------------------------------------
@@ -469,6 +493,26 @@ def test_a_reply_in_a_new_thread_is_found_behind_much_newer_mail(gmail, client):
     gmail.calls.clear()
     assert client.find_reply(thread_id, "r-2", begin - 1) is None
     assert gmail.paths().count("/messages") == 2 and len(gmail.calls) < 70  # it stops at mail that is older
+
+
+@pytest.mark.parametrize("hidden, found", [({"/threads"}, True), ({"/messages"}, True), ({"/threads", "/messages"}, False)])
+def test_a_reply_that_gmail_shows_in_one_place_only_is_found(gmail, client, hidden, found):
+    thread_id, go = send(gmail, client)
+    go()
+    gmail.hidden = hidden
+    assert bool(client.find_reply(thread_id, "r-1", 0)) is found
+
+
+def test_a_reply_that_shows_up_during_the_search_is_found(gmail, client):
+    thread_id, go = send(gmail, client)
+    go()
+    gmail.hidden = {"/threads", "/messages"}
+
+    def look(call):
+        if gmail.paths()[-2:-1] == ["/messages"]:  # the thread is read after the list
+            gmail.hidden = set()
+    gmail.on_call = look
+    assert client.find_reply(thread_id, "r-1", 0)
 
 
 def test_only_sent_mail_counts_as_our_reply(gmail, client):

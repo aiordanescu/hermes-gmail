@@ -32,34 +32,48 @@ pytestmark = needs_hermes
 
 ALICE, BOB, CAROL, DAVE = "alice@example.com", "bob@example.com", "carol@example.org", "dave@example.com"
 PICTURE = b"\x89PNG\r\n\x1a\n" + bytes(60)
-CLEAN_ROUTE = {"name": "gmail-clean", "platform": "gmail", "chat_id": "agent@example.com/clean", "profile": "mail-clean"}
+CLEAN_ROUTE = {"name": "gmail-clean", "platform": "gmail", "chat_id": "agent@example.com/clean", "bot_profile": "mail",
+               "profile": "mail-clean"}
+# The ways to run a clean profile that the README describes: the profile with the mailbox, the one that runs mail of
+# senders without ignore_rules, and the routes.
+LAYOUTS = {
+    "a profile for the mailbox": ("mail", "mail", [CLEAN_ROUTE]),
+    "ordinary mail in the default profile": ("mail-clean", "default", [{
+        "name": "gmail", "platform": "gmail", "chat_id": "agent@example.com", "bot_profile": "mail-clean",
+        "profile": "default"}])}
 READY = "[gmail] Connected"
 PUSH = {"watch_topic": "projects/example-project/topics/mail",
         "subscription": "projects/example-project/subscriptions/mail"}
 
 
-HERMES_GAP = "an internal profile-scoping bug"  # what Hermes itself calls it
+def write_config(home, config):
+    home.mkdir(parents=True, exist_ok=True)
+    path = home / "config.yaml"
+    path.with_suffix(".new").write_text(json.dumps(config))  # JSON is YAML
+    path.with_suffix(".new").replace(path)
 
 
 class Gateway:
-    def __init__(self, home, gmail, model, extra=None, config=None, env=None, clean=None):
-        """``clean`` adds the profile ``mail-clean`` and its route; its items change that profile's config."""
+    def __init__(self, home, gmail, model, extra=None, config=None, env=None, clean=None, mailbox="default", routes=()):
+        """``clean`` adds the profile ``mail-clean``; its items change that profile's config. ``mailbox`` names the
+        profile that has the mailbox: ``extra``, ``config``, the client and the sign-in go there. ``routes`` are for the
+        gateway, so for the config of the default profile."""
         # Not $HOME/.hermes: Hermes refuses to open that one when it notices it runs under a test.
-        self.home, self.gmail, self.clean = home / "hermes-home", gmail, None
-        self.home.mkdir(parents=True)
-        self.plugin = self.home / "plugins" / "gmail"
-        shutil.copytree(ROOT / "gmail", self.plugin, ignore=shutil.ignore_patterns("__pycache__"))
-        (self.home / ".env").write_text("".join(f"{name}={value}\n" for name, value in CLIENT.items()))
-        agent = {
+        self.root, self.gmail = home / "hermes-home", gmail
+        self.agent = {
             "model": {"provider": "custom", "base_url": model.url, "api_key": "none", "default": "cloud",
                       "context_length": 200_000},
             "providers": {"house": {"base_url": model.url, "context_length": 200_000}},
             "plugins": {"enabled": ["gmail-platform"]},
-            "platform_toolsets": {"gmail": ["terminal", "memory", "skills", "no_mcp"]},
+            "platform_toolsets": {"gmail": ["terminal", "memory", "skills", "vision", "no_mcp"]},
             "terminal": {"cwd": str(home)},
             "agent": {"api_max_retries": 1, "restart_drain_timeout": 3, "reasoning_overrides": {"local": "high"}}}
+        self.homes = {name: self.root if name == "default" else self.root / "profiles" / name for name in dict.fromkeys(
+            ["default", mailbox, *(["mail-clean"] if clean is not None else [])])}
+        self.home, self.clean = self.homes[mailbox], self.homes.get("mail-clean")
+        self.plugin = self.home / "plugins" / "gmail"
         self.config = {
-            **agent,
+            **self.agent,
             "fallback_providers": [{"provider": "custom", "model": "backup", "base_url": model.url, "api_key": "none"}],
             "platforms": {"gmail": {
                 "enabled": True, "channel_overrides": {gmail.address: {"provider": "house", "model": "local"}},
@@ -68,22 +82,22 @@ class Gateway:
                           "tools": {"allow": ["terminal", "vision_analyze"], "commands": ["echo tool-output-7"]},
                           **(extra or {})}}},
             **(config or {})}
-        if clean is not None:
-            self.clean = self.home / "profiles" / "mail-clean"
-            shutil.copytree(self.plugin, self.clean / "plugins" / "gmail")
-            (self.clean / "config.yaml").write_text(json.dumps(
-                {**agent, "model": {**agent["model"], "default": "clean"}, **clean}))
-            self.config.setdefault("gateway", {"multiplex_profiles": True, "profile_routes": [CLEAN_ROUTE]})
-        for path, name in ((self.home, "DEFAULT"), (self.clean, "CLEAN")):
-            if path:
-                (path / "SOUL.md").write_text(f"You are the {name}-SOUL.")
-                (path / "memories").mkdir()
-                (path / "memories" / "MEMORY.md").write_text(f"{name}-MEMORY")
-        self.write_config()
+        for name, path in self.homes.items():
+            shutil.copytree(ROOT / "gmail", path / "plugins" / "gmail", ignore=shutil.ignore_patterns("__pycache__"))
+            own = self.config if name == mailbox else {**self.agent, "model": {**self.agent["model"], "default": name}}
+            if name == "mail-clean":
+                own |= clean
+            if name == "default" and len(self.homes) > 1:
+                own.setdefault("gateway", {"multiplex_profiles": True, "profile_routes": list(routes)})
+            write_config(path, own)
+            (path / "SOUL.md").write_text(f"You are the {name}-SOUL.")
+            (path / "memories").mkdir()
+            (path / "memories" / "MEMORY.md").write_text(f"{name}-MEMORY")
+        (self.home / ".env").write_text("".join(f"{name}={value}\n" for name, value in CLIENT.items()))
         store_grant(self.plugin, self.home)
         paths = [p for p in sys.path if p and not p.startswith(str(ROOT))]
         self.env = {
-            "PATH": os.environ["PATH"], "HOME": str(home), "HERMES_HOME": str(self.home), "TMPDIR": str(home),
+            "PATH": os.environ["PATH"], "HOME": str(home), "HERMES_HOME": str(self.root), "TMPDIR": str(home),
             "PYTHONPATH": os.pathsep.join([str(certificates()), *paths]), "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",
             **{name: os.environ[name] for name in os.environ if name.upper().endswith("_PROXY")},
             **gmail.proxy_env(), **(env or {})}
@@ -97,22 +111,18 @@ class Gateway:
         (self.plugin / name).write_text(text.replace(old, new))
 
     def write_config(self):
-        path = self.home / "config.yaml"
-        path.with_suffix(".new").write_text(json.dumps(self.config))  # JSON is YAML
-        path.with_suffix(".new").replace(path)
+        write_config(self.home, self.config)
 
     def start(self, ready=READY):
         before = self.log().count(ready)
         with self.log_path.open("ab") as log:
             self.process = subprocess.Popen(
                 [sys.executable, "-m", "hermes_cli.main", "gateway", "run", "-vv", "--force"],
-                env=self.env, cwd=self.home.parent, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+                env=self.env, cwd=self.root.parent, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
         wait_for(lambda: self.log().count(ready) > before or self.process.poll() is not None
-                 or "No messaging platforms enabled" in self.log() or HERMES_GAP in self.log(), 90, "the gateway to start")
-        if HERMES_GAP in self.log() and self.clean and "platforms" in self.config:  # anywhere else it is our mistake
-            pytest.xfail("Hermes up to 1.1.2 cannot renew the sign-in of its first profile while it serves several")
+                 or "No messaging platforms enabled" in self.log(), 90, "the gateway to start")
         assert self.log().count(ready) > before, self.log()[-4000:]
-        pointer = self.home / "gateway.sock.path"  # Hermes puts its control socket in /tmp when the home's path is long
+        pointer = self.root / "gateway.sock.path"  # Hermes puts its control socket in /tmp when the home's path is long
         if pointer.exists():
             self.socket_dirs.add(Path(pointer.read_text().strip()).parent)
         return self
@@ -126,7 +136,8 @@ class Gateway:
         self.stop(signal.SIGKILL)
 
     def hermes(self, *args):
-        done = subprocess.run([sys.executable, "-m", "hermes_cli.main", *args], env=self.env, cwd=self.home.parent,
+        profile = [] if self.home == self.root else ["-p", self.home.name]
+        done = subprocess.run([sys.executable, "-m", "hermes_cli.main", *profile, *args], env=self.env, cwd=self.root.parent,
                               capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
         return done.returncode, done.stdout
 
@@ -258,6 +269,19 @@ def test_a_mail_cannot_pull_in_files(gmail, model, gateway):
     assert "notes.txt" in str(request["messages"][-1]) and only_reply(gmail, mail).text.strip() == "read it"
 
 
+def test_which_pictures_the_agent_can_open(gmail, model, gateway):
+    gw = gateway(start=False)
+    private = gw.home.parent / "private.png"
+    private.write_bytes(PICTURE + b"0")
+    gw.start()
+    own = gmail.deliver(text="[[see]]", attachments=[("cat.png", "image/png", PICTURE)])
+    other = gmail.deliver(text=f"[[see {private}]]")
+    finished(gw, own, other)
+    assert "opens only the pictures of this mail" in only_reply(gmail, other).text
+    answer = only_reply(gmail, own).text
+    assert answer.startswith("Done: ") and "opens only" not in answer and "not found" not in answer, answer
+
+
 def test_conversations(gmail, model, gateway):
     gw = gateway()
     first = gmail.deliver(text="[[slow 3 first]]")
@@ -269,6 +293,33 @@ def test_conversations(gmail, model, gateway):
     assert only_reply(gmail, second).text.strip() == "slow 3 first | history second"  # one session, one after the other
     assert only_reply(gmail, other).text.strip() == "history from bob"  # the same thread, but a session of its own
     assert [only_reply(gmail, one).header("To") for one in (first, second, other)] == [ALICE, ALICE, BOB]
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_conversations_with_two_profiles(gmail, model, gateway, layout):
+    """Every sender has a conversation of their own, a copy goes to the others, and every sign-in runs out once."""
+    mailbox, ordinary, routes = LAYOUTS[layout]
+    gw = gateway(clean={}, mailbox=mailbox, routes=routes, extra={
+        "reply_to": "all", "senders": {BOB: {"ignore_rules": True}}})
+    copied = {"To": f"{gmail.address}, {ALICE}, {BOB}"}
+    first = gmail.deliver(text="[[history first]]", headers=copied)
+    finished(gw, first)
+    gmail.expire_access()
+    renewed = gmail.paths().count("/token")
+    thread = gmail.mails[first].thread_id
+    second, other = [gmail.deliver(sender=sender, text=f"[[history {text}]]", thread_id=thread, headers=copied)
+                     for sender, text in ((ALICE, "second"), (BOB, "from bob"))]
+    finished(gw, second, other)
+    gmail.expire_access()
+    last = gmail.deliver(sender=BOB, text="[[history again]]", thread_id=thread)
+    finished(gw, last)
+    assert [only_reply(gmail, one).text.strip() for one in (first, second, other, last)] == [
+        "history first", "history first | history second", "history from bob", "history from bob | history again"]
+    assert [(only_reply(gmail, one).header("To"), only_reply(gmail, one).header("Cc")) for one in (first, second, other)
+            ] == [(ALICE, BOB), (ALICE, BOB), (BOB, ALICE)]
+    assert gmail.paths().count("/token") >= renewed + 2 and len(gmail.sent()) == 4 and "failed" not in gw.plugin_log()
+    for text, profile in (("history second", ordinary), ("history from bob", "mail-clean")):
+        assert all(f"{profile}-SOUL" in str(body["messages"]) for body in requests_with(model, text))
 
 
 # -- Who is not answered --------------------------------------------------------
@@ -313,6 +364,9 @@ def test_a_sender_removed_during_the_turn_gets_no_reply(gmail, model, gateway):
     assert [one.header("To") for one in gmail.sent()] == [ALICE]
 
 
+OWN = {"mailbox": "mail", "routes": [CLEAN_ROUTE], "extra": {"senders": {BOB: {"ignore_rules": True}}}}
+
+
 @pytest.mark.parametrize("options, message", [
     (dict(extra={"allowed_domains": ["example.org"]}), "GMAIL_ALLOW_ALL_USERS=true"),
     (dict(extra={"allow_from": ["Alice@example.com"]}), "lower case"),
@@ -321,11 +375,12 @@ def test_a_sender_removed_during_the_turn_gets_no_reply(gmail, model, gateway):
     (dict(extra={"address": "other@example.com"}), "another mailbox"),
     (dict(env={"GATEWAY_PROXY_URL": "http://127.0.0.1:9"}), "proxy mode"),
     (dict(extra={"ignore_rules": True}), "gateway.profile_routes"),
-    (dict(extra={"ignore_rules": True}, clean={"plugins": {}}), "does not have the plugin"),
-    (dict(clean={}, extra={"ignore_rules": False}, config={"gateway": {"multiplex_profiles": True, "profile_routes": [
-        {"platform": "gmail", "profile": "mail-clean"}]}}), "without ignore_rules"),
-    (dict(clean={}, extra={"ignore_rules": True}, config={"gateway": {"multiplex_profiles": True, "profile_routes": [
-        CLEAN_ROUTE, {"platform": "gmail", "thread_id": "x", "profile": "default"}]}}), "names a thread or guild")])
+    (dict(clean={}), "cannot renew a sign-in of the default profile"),  # the mailbox is in the default profile
+    (dict(clean={}, config={"gateway": {}}), "cannot renew a sign-in of the default profile"),  # Hermes sets it by itself
+    (dict(**OWN, clean={"plugins": {}}), "does not have the plugin"),
+    (dict(**OWN, clean={"plugins": {"enabled": ["gmail-platform"], "isolation": "host"}}), "plugins.isolation"),
+    (dict(OWN, routes=[{**CLEAN_ROUTE, "chat_id": None}], clean={}), "needs a clean profile"),
+    (dict(OWN, routes=[CLEAN_ROUTE, {**CLEAN_ROUTE, "thread_id": "x"}], clean={}), "names a thread or guild")])
 def test_a_setup_that_is_refused(gmail, model, gateway, options, message):
     gmail.deliver(text="[[say no]]")
     gw = gateway(ready="gmail failed to connect", **options)
@@ -379,11 +434,10 @@ def test_a_broken_tool_policy_refuses(gmail, model, gateway):
 # -- Crash and restart ----------------------------------------------------------
 
 
-@pytest.mark.parametrize("moment", ["before the turn", "during the turn", "in the clean profile", "reply stored",
-                                    "send without an answer", "send never arrived", "sent, not noted"])
+@pytest.mark.parametrize("moment", ["before the turn", "during the turn", "reply stored", "send without an answer",
+                                    "send never arrived", "sent, not noted"])
 def test_a_crash(gmail, model, gateway, moment):
-    clean = moment == "in the clean profile"
-    gw = gateway(start=False, extra={"ignore_rules": clean}, **({"clean": {}} if clean else {}))
+    gw = gateway(start=False)
     gw.edit_plugin("adapter.py", "RESEND_SECONDS = 90", "RESEND_SECONDS = 3")
     noted = "await asyncio.to_thread(self._store.sent, row.gmail_id, sent_id)"
     if moment == "sent, not noted":
@@ -397,7 +451,7 @@ def test_a_crash(gmail, model, gateway, moment):
                 gw.kill()
         gmail.on_call = look
 
-    during = moment in ("during the turn", "in the clean profile")
+    during = moment == "during the turn"
     if moment == "before the turn":
         kill_at("/messages/", "full")
     elif moment == "reply stored":
@@ -419,8 +473,7 @@ def test_a_crash(gmail, model, gateway, moment):
         wait_for(gmail.sent, what="the send")
         gw.kill()
     gw.process.wait(60)
-    assert gw.state(mail) == {"before the turn": "new", "during the turn": "running", "in the clean profile": "running",
-                              "reply stored": "ready"}.get(moment, "sending")
+    assert gw.state(mail) == {"before the turn": "new", "during the turn": "running", "reply stored": "ready"}.get(moment, "sending")
     gmail.heal()
     if moment == "sent, not noted":
         gw.edit_plugin("adapter.py", "__import__('os')._exit(9)", noted)
@@ -430,6 +483,25 @@ def test_a_crash(gmail, model, gateway, moment):
     assert only_reply(gmail, mail).text.strip() == "the answer"
     assert len(model.turns) == (2 if during else 1) and gw.rows()[mail][2:] == (2 if during else 1, {
         "send never arrived": 2}.get(moment, 1))
+
+
+@pytest.mark.parametrize("ignore_rules", [False, True], ids=["ordinary mail", "in the clean profile"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_crash_with_two_profiles(gmail, model, gateway, layout, ignore_rules):
+    mailbox, ordinary, routes = LAYOUTS[layout]
+    gw = gateway(clean={}, mailbox=mailbox, routes=routes, extra={"senders": {ALICE: {"ignore_rules": ignore_rules}}})
+    mail = gmail.deliver(text="[[slow 4 the answer]]")
+    wait_for(lambda: model.turns, what="the turn")
+    gw.kill()
+    assert gw.state(mail) == "running"
+    gmail.expire_access()
+    gw.start()
+    finished(gw, mail)
+    time.sleep(3)  # would Hermes answer once more by itself?
+    assert only_reply(gmail, mail).text.strip() == "the answer" and len(gmail.sent()) == 1
+    assert len(model.turns) == 2 and gw.rows()[mail][2:] == (2, 1)
+    soul = f"{'mail-clean' if ignore_rules else ordinary}-SOUL"
+    assert all(soul in str(body["messages"]) for body in model.requests)
 
 
 def test_a_turn_cut_off_twice_ends_with_the_fallback(gmail, model, gateway):
@@ -573,19 +645,26 @@ def test_the_official_sign_in(gmail, model, gateway):
     assert only_reply(gmail, mail).text.strip() == "signed in"
 
 
-def test_a_mailbox_of_another_profile_uses_the_sign_in_of_that_profile(gmail, model, gateway):
-    gw = gateway(start=False, clean={}, config={"gateway": {"multiplex_profiles": True}})
-    (gw.home / "auth.json").unlink()
-    (gw.home / ".env").rename(gw.clean / ".env")
-    config = json.loads((gw.clean / "config.yaml").read_text()) | {"platforms": gw.config.pop("platforms")}
-    (gw.clean / "config.yaml").write_text(json.dumps(config))
-    gw.write_config()
-    store_grant(gw.clean / "plugins" / "gmail", gw.clean)  # has run out, so it is renewed with the client in that .env
-    gw.start()
-    mail = gmail.deliver(text="[[say from the other one]]")
-    wait_for(lambda: gmail.sent(), what="the reply")
-    assert only_reply(gmail, mail).text.strip() == "from the other one"
-    assert any("CLEAN-SOUL" in str(request) for request in model.requests)
+def test_the_bug_of_hermes_that_launch_profile_py_is_about(gmail, model, gateway):
+    """The day this fails with a newer Hermes, gmail/launch_profile.py can go. Without its look at the settings, as if the
+    second profile came later: the mailbox connects, and the first renewal is refused."""
+    bell = FakePubSub(gmail)
+    try:
+        gw = gateway(start=False, clean={}, extra=PUSH)
+        gw.edit_plugin("launch_profile.py", "    return ADVICE if default and", "    return ADVICE if False and")
+        store_grant(gw.plugin, gw.home, access_token="access-0", seconds=3000)
+        store_grant(gw.plugin, gw.home, "pubsub", "pubsub-refresh-1")
+        gmail.access_tokens.add("access-0")
+        gw.start()
+        wait_for(lambda: "Push does not work (wrong_profile)" in gw.plugin_log(), what="the refusal for push")
+        code, output = gw.hermes("gmail", "status")
+        assert code == 1 and "(wrong_profile)" in output and "needs another profile" in output and "auth add" not in output
+        gmail.expire_access()
+        mail = gmail.deliver()
+        wait_for(lambda: "A Gmail call failed: Hermes up to 1.1.2 cannot renew" in gw.plugin_log(), what="the refusal")
+        assert mail not in gw.rows() and gmail.paths().count("/token") == 0
+    finally:
+        bell.drop()
 
 
 def test_a_sign_in_revoked_while_the_gateway_runs(gmail, model, gateway):
@@ -605,12 +684,21 @@ def test_a_sign_in_revoked_while_the_gateway_runs(gmail, model, gateway):
     assert not re.search("refresh-[12]|access-|client-secret", gw.log())
 
 
-def test_a_store_of_version_1(gmail, model, gateway):
-    """What was answered stays answered, a stored reply goes out as it is, and reading goes on at the cursor."""
+def move_data(old, new):
+    """What README.md says about moving a mailbox to another profile."""
+    (new / "plugin-data").mkdir(exist_ok=True)
+    (old / "plugin-data" / "gmail-platform").rename(new / "plugin-data" / "gmail-platform")
+
+
+@pytest.mark.parametrize("layout", [None, *LAYOUTS])
+def test_a_store_of_version_1(gmail, model, gateway, layout):
+    """What was answered stays answered, a stored reply goes out as it is, and reading goes on at the cursor. Also when
+    the mailbox moves from the default profile to another one."""
     seen, old = gmail.deliver(text="[[say again]]"), gmail.deliver(text="[[say never]]")
     waiting, missed = gmail.deliver(text="[[say x]]"), gmail.deliver(text="[[say missed]]")
-    gw = gateway(start=False)
-    folder = gw.home / "plugin-data" / "gmail-platform"
+    mailbox, _, routes = LAYOUTS[layout] if layout else ("default", "", [])
+    gw = gateway(start=False, mailbox=mailbox, routes=routes, **({"clean": {}} if layout else {}))
+    folder = gw.root / "plugin-data" / "gmail-platform"
     raw = (f"From: {gmail.address}\r\nTo: {ALICE}\r\nSubject: Re: Hello\r\nIn-Reply-To: <mail-3@example.com>\r\n"
            "References: <mail-3@example.com>\r\nX-Hermes-Reply-Id: r-1\r\n\r\nwritten by 1.x").encode()
     now = int(time.time())
@@ -624,11 +712,34 @@ def test_a_store_of_version_1(gmail, model, gateway):
         conn.executemany("INSERT INTO meta VALUES (?, ?)", {
             "mailbox": gmail.address, "cursor": str(gmail.mails[waiting].history_id), "first_start": str(now - 9999),
             "last_sync": str(now - 60), "stream": "not_installed"}.items())
+    if layout:
+        move_data(gw.root, gw.home)
     gw.start()
     finished(gw, waiting, missed)
     assert only_reply(gmail, waiting).text.strip() == "written by 1.x"
     assert only_reply(gmail, missed).text.strip() == "missed" and model.turns == ["say missed"]
     assert replies(gmail, seen) == replies(gmail, old) == [] and gw.state(seen) == "sent" and gw.state(old) == "ignored"
+
+
+def test_conversations_go_on_when_only_the_mailbox_moves(gmail, model, gateway):
+    """From the default profile alone to the layout in which ordinary mail stays there. The default profile keeps its
+    sessions, so only the settings, the sign-in and the data of the plugin move."""
+    old = gateway()
+    first = gmail.deliver(text="[[history first]]")
+    finished(old, first)
+    old.stop()
+    meanwhile = gmail.deliver(text="[[history meanwhile]]", thread_id=gmail.mails[first].thread_id)
+    mailbox, ordinary, routes = LAYOUTS["ordinary mail in the default profile"]
+    gw = gateway(start=False, clean={}, mailbox=mailbox, routes=routes)
+    for path in old.root.iterdir():
+        if path.name == "sessions" or path.name.startswith("state.db"):
+            (shutil.copytree if path.is_dir() else shutil.copy)(path, gw.root / path.name, **(
+                {"dirs_exist_ok": True} if path.is_dir() else {}))
+    move_data(old.root, gw.home)
+    gw.start()
+    finished(gw, first, meanwhile)
+    assert only_reply(gmail, meanwhile).text.strip() == "history first | history meanwhile"
+    assert only_reply(gmail, first) and len(gmail.sent()) == 2
 
 
 # Put before everything else in the Hermes under test. It writes down every planted file that is opened or run, whoever
@@ -644,10 +755,20 @@ def _note(what):
     os.write(descriptor, (what + "\\n").encode())
     os.close(descriptor)
 
+def _programs(args):
+    # every word of a command, also of one for a shell
+    words = args[1] if len(args) > 1 and isinstance(args[1], (list, tuple)) else args[1:2]
+    return [part for word in words if isinstance(word, (str, bytes, os.PathLike)) for part in os.fsdecode(word).split()]
+
 def _watch(event, args):
-    if event in ("open", "os.listdir", "os.scandir", "subprocess.Popen", "os.exec", "os.posix_spawn"):
-        text = os.fsdecode(args[0]) if isinstance(args[0], (str, bytes)) else ""
-        if any(text.startswith(one) for one in _PLANTED):
+    if event in ("open", "os.listdir", "os.scandir", "subprocess.Popen", "os.exec", "os.posix_spawn", "sqlite3.connect"):
+        text = os.fsdecode(args[0]) if isinstance(args[0], (str, bytes, os.PathLike)) else ""
+        if event == "sqlite3.connect":  # also as an address: file:...?mode=ro
+            text = text.removeprefix("file:")
+        # A program without a folder is looked up in PATH, by the child itself.
+        named = [text] if event not in ("subprocess.Popen", "os.exec", "os.posix_spawn") else [text, *_programs(args)]
+        if any(name.startswith(one) or name == os.path.basename(one) and "/bin/" in one
+               for one in _PLANTED for name in named if name):
             _note(f"{event} {text}")
 sys.addaudithook(_watch)
 
@@ -738,9 +859,18 @@ def test_nothing_that_lies_around_on_the_host_is_used(gmail, model, gateway, tmp
         "PLANTED_NAMES": "|".join(variables), "PYTHONPATH": f"{watcher}{os.pathsep}{gw.env['PYTHONPATH']}"}
     try:
         # The watcher itself works.
-        subprocess.run([sys.executable, "-c", f"open({key!r}).read()"], env=gw.env, check=True, timeout=30)
-        assert log.read_text() == f"open {key}\n"
-        log.unlink()
+        database = str(home / ".config/gcloud/credentials.db")
+        for code, found in {
+                f"open({key!r}).read()": f"open {key}",
+                "import subprocess; subprocess.run(['gcloud', 'auth'])": "subprocess.Popen gcloud",
+                "import subprocess; subprocess.run('echo; gcloud auth', shell=True)": "subprocess.Popen /bin/sh",
+                "import os; os.execvp('gcloud', ['gcloud'])": f"os.exec {tools}/gcloud",
+                f"import sqlite3; sqlite3.connect({database!r})": f"sqlite3.connect {database}",
+                f"import sqlite3; sqlite3.connect('file:{database}?mode=ro', uri=True)": f"sqlite3.connect {database}?mode=ro",
+        }.items():
+            subprocess.run([sys.executable, "-c", code], env=gw.env, check=True, timeout=30, stdout=subprocess.DEVNULL)
+            assert log.read_text().splitlines()[0] == found
+            log.unlink()
         if signed_in:
             store_grant(gw.plugin, gw.home, "pubsub", "pubsub-refresh-1")
             gw.start()
@@ -775,20 +905,27 @@ def test_nothing_that_lies_around_on_the_host_is_used(gmail, model, gateway, tmp
 # -- Per sender: context, memory, tools -----------------------------------------
 
 
-def test_two_profiles(gmail, model, gateway):
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_two_profiles(gmail, model, gateway, layout):
     """alice has neither switch, bob both, carol only ``ignore_rules`` and dave only ``no_memory_writes``."""
     from gmail.adapter import _session_thread
     look_back = {"memory": {"nudge_interval": 1}, "skills": {"creation_nudge_interval": 1}}
     # Routes by thread are refused at connect. Without that refusal, as if they came later, they take one mail of alice
     # and one of bob to the wrong profile.
-    stray = [{"platform": "gmail", "thread_id": _session_thread(sender, "astray"), "profile": profile}
-             for sender, profile in ((ALICE, "mail-clean"), (BOB, "default"))]
-    gw = gateway(start=False, clean=look_back, env={"GMAIL_ALLOW_ALL_USERS": "true"}, extra={
+    mailbox, ordinary, routes = LAYOUTS[layout]
+    stray = [{"platform": "gmail", "thread_id": _session_thread(sender, "astray"), "profile": profile,
+              "bot_profile": mailbox} for sender, profile in ((ALICE, "mail-clean"), (BOB, ordinary))]
+    gw = gateway(start=False, clean=look_back, mailbox=mailbox, routes=[*routes, *stray], extra={
         "allow_from": [ALICE, BOB, DAVE], "allowed_domains": ["example.org"], "senders": {
             BOB: {"ignore_rules": True, "no_memory_writes": True,
                   "tools": {"allow": ["terminal", "memory", "vision_analyze"], "commands": ["echo only-for-bob"]}},
             "@example.org": {"ignore_rules": True}, DAVE: {"no_memory_writes": True}}},
-        config={**look_back, "gateway": {"multiplex_profiles": True, "profile_routes": [CLEAN_ROUTE, *stray]}})
+        config=look_back)
+    with (gw.home / ".env").open("a") as file:
+        file.write("GMAIL_ALLOW_ALL_USERS=true\n")
+    if ordinary != mailbox:
+        config = json.loads((gw.homes[ordinary] / "config.yaml").read_text())
+        write_config(gw.homes[ordinary], config | look_back)
     gw.edit_plugin(
         "routes.py", 'raise ConfigError("a gateway.profile_routes entry for gmail names a thread or guild")', "continue")
     gw.start()
@@ -797,8 +934,8 @@ def test_two_profiles(gmail, model, gateway):
     finished(gw, *mails.values())
     wait_for(lambda: len(model.reviews) == 4, what="the reviews")
 
-    memory, clean_memory = [(home / "memories" / "MEMORY.md").read_text() for home in (gw.home, gw.clean)]
-    skill, clean_skill = [bool(list((home / "skills").rglob("from-the-review"))) for home in (gw.home, gw.clean)]
+    memory, clean_memory = [(home / "memories" / "MEMORY.md").read_text() for home in (gw.homes[ordinary], gw.clean)]
+    skill, clean_skill = [bool(list((home / "skills").rglob("from-the-review"))) for home in (gw.homes[ordinary], gw.clean)]
     assert [name for name in senders if f"note from {name}" in memory] == ["alice"]
     assert [name for name in senders if f"note from {name}" in clean_memory] == ["carol"]
     assert skill and clean_skill and "noted by the review" in memory and "noted by the review" in clean_memory
@@ -812,10 +949,15 @@ def test_two_profiles(gmail, model, gateway):
         # What the model saw of the agent it runs in, and which model that was
         asked = [body for body in model.requests if f"note from {name}" in str(body["messages"][1:])]
         bodies = [str(body["messages"]) for body in asked]
-        here, there = ("CLEAN", "DEFAULT") if name in ("bob", "carol") else ("DEFAULT", "CLEAN")
-        assert {body["model"] for body in asked} == {"clean" if here == "CLEAN" else "local"}
+        here, there = ("mail-clean", ordinary) if name in ("bob", "carol") else (ordinary, "mail-clean")
+        assert {body["model"] for body in asked} == {
+            here if here != mailbox else "local" if here == ordinary else "cloud"}
         assert bodies and all(f"{here}-SOUL" in body and f"{here}-MEMORY" in body for body in bodies)
         assert not any(f"{there}-SOUL" in body or f"{there}-MEMORY" in body for body in bodies)
+
+    for name, home in (("bob", gw.clean), ("dave", gw.homes[ordinary])):  # Hermes itself keeps every conversation
+        with contextlib.closing(sqlite3.connect(home / "state.db")) as conn:
+            assert conn.execute("SELECT count(*) FROM messages WHERE content LIKE ?", (f"%note from {name}%",)).fetchone()[0]
 
     turns = len(model.requests)
     strays = [gmail.deliver(sender=sender, text="[[say astray]]", thread_id="astray") for sender in (ALICE, BOB)]

@@ -112,6 +112,11 @@ class FakeModel:
         if name == "run":  # interim text, then a tool, then the answer
             return say(f"Done: {results[-1]['content'][:2000]}") if results else call(
                 "Let me look at that first.", ("terminal", {"command": rest}))
+        if name == "see":  # a picture: the one of the mail, or the one at that path
+            path = rest or next(iter(re.findall(
+                r"(?:Image attached at|image_url): (.+?)\]", text_of(messages[last_user]))), "")
+            return say(f"Done: {str(results[-1]['content'])[:2000]}") if results else call(
+                "", ("vision_analyze", {"image_url": path, "question": "What is it?"}))
         if name == "remember":
             return say(f"Done: {results[-1]['content'][:2000]}") if results else call("", remember(rest))
         if name == "fail":

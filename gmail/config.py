@@ -15,6 +15,7 @@ FALLBACK_TEXT = "Sorry, I could not work out an answer to this message. Please t
 
 # Tools that only look things up: the web, the pictures of the message, the installed skills. Reading files and
 # earlier conversations is not among them, because whatever is read can end up in a web address or a reply.
+FILE_TOOLS = {"vision_analyze": "image_url", "video_analyze": "video_url"}  # and the argument that can be a path
 READING_TOOLS = frozenset({"web_search", "web_extract", "vision_analyze", "skills_list", "skill_view"})
 
 # One command without anything a shell would act on: plain words, '...', and "..." without $ ` or \.
@@ -80,6 +81,7 @@ class ToolRules:
     scripts: tuple[ScriptRule, ...]
     commands: frozenset[str]
     browser_blocked_hosts: frozenset[str]
+    local_files: frozenset[str] = frozenset()  # tools that may open any file, not only those of the mail
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,7 +295,8 @@ def _tools(tools: _Section, hermes_home: Path) -> ToolRules:
         tools.words("allow", lambda name: name if re.fullmatch(r"[\w.:-]+", name) else "",
                     "a tool name, no wildcards") or READING_TOOLS,
         tuple(scripts), frozenset(commands),
-        tools.words("browser_blocked_hosts", _plain_domain, "a host name such as shop.example.com"))
+        tools.words("browser_blocked_hosts", _plain_domain, "a host name such as shop.example.com"),
+        tools.words("local_files", lambda name: name if name in FILE_TOOLS else "", " or ".join(FILE_TOOLS)))
     tools.done()
     return rules
 

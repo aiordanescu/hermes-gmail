@@ -10,10 +10,10 @@ from typing import Any, Optional
 from hermes_sdk import CliArgument, CliContext, CliResult, Plugin, Services
 from hermes_sdk.commands import CliValue
 
-from . import config, routes
+from . import config, launch_profile, routes
 from .errors import ApiError
 from .gmail_api import GmailClient
-from .gmail_push import BROKEN, subscription_problem
+from .gmail_push import BROKEN, UNCHECKED, UNCHECKED_NOTE, subscription_problem
 from .sign_in import CLIENT_VARIABLES, Account, SignInNeeded
 from .store import UNFINISHED, Store, StoreError, open_readonly
 
@@ -74,11 +74,14 @@ def status(ctx: CliContext, args: Mapping[str, CliValue]) -> CliResult:
             problems += _overdue(store, _settings(ctx.services))
         except config.ConfigError as exc:
             problems.append(f"Bad setting: {exc}")
-    found["problems"] = problems
+    notes = [UNCHECKED_NOTE] if found.get("push_stream") == UNCHECKED else []
+    found |= {"problems": problems, "notes": notes}
     if args.get("json"):
         return CliResult(json.dumps(found, indent=2), int(bool(problems)))
-    lines = [f"{name.replace('_', ' ')}: {_plain(value)}" for name, value in found.items() if name != "problems"]
-    return CliResult("\n".join([*lines, *(f"PROBLEM: {problem}" for problem in problems)]), int(bool(problems)))
+    lines = [f"{name.replace('_', ' ')}: {_plain(value)}" for name, value in found.items()
+             if name not in ("problems", "notes")]
+    return CliResult("\n".join([*lines, *(f"PROBLEM: {problem}" for problem in problems),
+                                *(f"NOTE: {note}" for note in notes)]), int(bool(problems)))
 
 
 def _plain(value: Any) -> str:
@@ -100,7 +103,7 @@ def _state(store: Store, pubsub: Account) -> tuple[dict[str, Any], list[str]]:
               if (row := store.get(one)) and row.updated_at > time.time() - RECENT_SECONDS]
     problems = [f"{len(recent)} replies of the last days are not confirmed or not as meant"] if recent else []
     if found["push_stream"] in BROKEN:
-        problems.append(f"Push notifications do not work: {found['push_stream']}" + (
+        problems.append(f"Push notifications do not work ({found['push_stream']}): {BROKEN[found['push_stream']]}" + (
             f". Run: {pubsub.command}" if found["push_stream"] == "bad_credentials" else ""))
     return found, problems
 
@@ -125,8 +128,14 @@ def check(ctx: CliContext, args: Mapping[str, CliValue]) -> CliResult:
     allow_all = (ctx.services.secrets.get("GMAIL_ALLOW_ALL_USERS") or "").strip().lower()
     if settings.allowed_domains and allow_all not in ("1", "true", "yes", "on"):
         problems.append("allowed_domains needs GMAIL_ALLOW_ALL_USERS=true, which opens only Hermes's own second gate")
-    if problem := routes.problem(settings, ctx.services):
-        problems.append(problem[0].upper() + problem[1:])
+    try:
+        if problem := launch_profile.problem(ctx.services):
+            problems.append(problem)
+        elif warning := launch_profile.warning(ctx.services):
+            notes.append(warning)
+        routes.check(settings, ctx.services)
+    except config.ConfigError as exc:
+        problems.append(f"Bad setting: {exc}")
     for name in CLIENT_VARIABLES:
         if not (ctx.services.secrets.get(name) or "").strip():
             problems.append(f"{name} is not set. Put it into the .env file of this profile")
@@ -142,10 +151,10 @@ def check(ctx: CliContext, args: Mapping[str, CliValue]) -> CliResult:
     if settings.subscription and (problem := _sign_in_problem(pubsub)):
         problems.append(problem)
     elif settings.subscription and (state := subscription_problem(pubsub, settings)):
-        if state == "permission_denied":  # reading messages and looking at the subscription are separate rights
-            notes.append("This sign-in may not look at the subscription, so its topic was not compared")
+        if state == UNCHECKED:
+            notes.append(UNCHECKED_NOTE)
         else:
-            problems.append(f"The Pub/Sub subscription does not work: {state}")
+            problems.append(f"The Pub/Sub subscription does not work ({state}): {BROKEN.get(state, 'no answer from Google')}")
     try:
         store = open_readonly(store_path(ctx.services))
         if store.meta("mailbox") not in (None, settings.address):

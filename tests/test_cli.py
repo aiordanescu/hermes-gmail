@@ -159,18 +159,48 @@ def test_check_of_push(ctx, gmail, hermes):
     hermes.sign_in("pubsub", "pubsub-refresh-1")
     store(ctx).set_meta("watch_expiry", str(int(time.time() + 86_400) * 1000))
     assert cli.check(ctx, {}).status == 0, cli.check(ctx, {}).text
-    bell.fail(403)
+    bell.viewer = False
     result = cli.check(ctx, {})
-    assert result.status == 0 and "NOTE: This sign-in may not look at the subscription" in result.text
+    assert result.status == 0 and "NOTE: The sign-in for pubsub may read messages of the subscription but not" in result.text
     bell.fail(404)
-    assert "The Pub/Sub subscription does not work: not_found" in cli.check(ctx, {}).text
+    assert "The Pub/Sub subscription does not work (not_found): the subscription does not exist" in cli.check(ctx, {}).text
+    bell.heal()
+    bell.viewer, bell.topic = True, "projects/example-project/topics/other"
+    assert "(wrong_topic)" in cli.check(ctx, {}).text and cli.check(ctx, {}).status == 1
     assert bell.pulls == 0 and bell.acked == []
 
 
 def test_status_says_how_to_repair_push(ctx):
     from gmail import cli
-    with_reply(ctx, "a").set_meta("stream", "bad_credentials")
-    assert "bad_credentials. Run: hermes -p mail auth add gmail-platform:pubsub" in cli.status(ctx, {}).text
+    made = with_reply(ctx, "a")
+    command = "Run: hermes -p mail auth add gmail-platform:pubsub"
+    for state, words in {"bad_credentials": command, "wrong_topic": "another topic than watch_topic",
+                         "in_use": "another mailbox", "wrong_profile": "needs another profile"}.items():
+        made.set_meta("stream", state)
+        result = cli.status(ctx, {})
+        assert result.status == 1 and f"({state})" in result.text and words in result.text
+        assert (command in result.text) is (state == "bad_credentials")
+    made.set_meta("stream", "streaming_unchecked")
+    result = cli.status(ctx, {})
+    assert "NOTE: " in result.text and "not compared with watch_topic" in result.text and "Push" not in result.text
+
+
+def test_check_of_a_mailbox_in_the_default_profile(ctx, gmail):
+    """Hermes up to 1.1.2 cannot renew its sign-in once one gateway serves several profiles."""
+    from gmail import cli
+    home = ctx.services.profile_home
+    (home / "profiles" / "work").mkdir(parents=True)
+    assert cli.check(ctx, {}).text.count("another profile") == 0
+    (home / "profiles" / "work" / "config.yaml").write_text("{}")
+    result = cli.check(ctx, {})  # Hermes may switch it on at the next start
+    assert result.status == 0 and "NOTE: There is another profile" in result.text
+    (home / "config.yaml").write_text("gateway: {multiplex_profiles: true}")
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "PROBLEM: Hermes up to 1.1.2 cannot renew" in result.text and "NOTE: There is another" not in result.text
+    ctx.services.profiles.active, ctx.services.profile_home = "work", home / "profiles" / "work"
+    assert "another profile" not in cli.check(ctx, {}).text
+    (home / "config.yaml").write_text("[")
+    assert "cannot read config.yaml" in cli.check(ctx, {}).text
 
 
 def test_renew(ctx, gmail):

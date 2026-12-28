@@ -145,6 +145,7 @@ class FakeGmail:
         self.requests: list[str] = []  # every request as it came, for tests that look for what must not be there
         self.strangers: list[str] = []  # other hosts that somebody wanted to reach through the proxy
         self.pubsub = None  # a FakePubSub puts itself here
+        self.hidden: set[str] = set()  # "/threads" or "/messages": where sent mail does not show up yet
         self.rotate_to = ""  # the refresh token that the next refresh hands out
         self.on_call: Callable[[Call], None] = lambda call: None  # runs before a call is answered
         self._count, self._history_id, self._oldest_history = 0, 1000, 0
@@ -332,6 +333,7 @@ class FakeGmail:
             after = re.search(r"after:(\d+)", one.get("q", ""))
             mails, more = self._page([m for m in reversed(self.mails.values())
                                       if set(query.get("labelIds", [])) <= set(m.labels)
+                                      and not ("/messages" in self.hidden and "SENT" in m.labels)
                                       and not {"SPAM", "TRASH"} & set(m.labels)
                                       and (not after or m.received_at > int(after[1]))], one)
             return ({"messages": [{"id": m.id, "threadId": m.thread_id} for m in mails]} if mails else {}) | more
@@ -340,7 +342,8 @@ class FakeGmail:
         kind, _, rest = call.path.lstrip("/").partition("/")
         wanted = [name.lower() for name in query.get("metadataHeaders", [])]
         if kind == "threads":
-            mails = [m for m in self.mails.values() if m.thread_id == rest]
+            mails = [m for m in self.mails.values() if m.thread_id == rest
+                     and not ("/threads" in self.hidden and "SENT" in m.labels)]
             if mails:
                 return {"id": rest, "messages": [self._resource(m, one, wanted) for m in mails]}
         gmail_id, _, attachment_id = rest.partition("/attachments/")

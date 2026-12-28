@@ -36,12 +36,12 @@ from hermes_sdk import (
     HookContext, Plugin, Services, SessionOrigin, SetupContext, review as review_hooks, tool as tool_hooks,
     turn as turn_hooks)
 from hermes_sdk.hooks import (
-    BackgroundReview, BlockTurn, SkipSkills, ToolBlock, ToolProposed, TurnEnded, TurnInput, TurnReply)
+    BackgroundReview, BlockTurn, SkipSkills, ToolBlock, ToolFinished, ToolProposed, TurnEnded, TurnInput, TurnReply)
 from hermes_sdk.platform import (
     ApprovalCard, Attachment, Authorized, ChatInfo, Dispatch, Inbound, Media, Outbound, Platform, PlatformDashboard,
     PlatformSettings, PlatformTraits, Receipt, ReportFailure, ReportStatus, is_silent, strip_silence_marker)
 
-from . import config, outbound, routes, sender_auth, tool_policy
+from . import config, launch_profile, outbound, routes, sender_auth, tool_policy
 from .cli import commands, store_path
 from .errors import Ambiguous, ApiError, AuthFailed, HistoryGone, NotFound, RateLimited, Unreachable
 from .gmail_api import GmailClient
@@ -108,6 +108,8 @@ class _Turn:
         self.answer = ""  # the model's final text
         self.files: list[str] = []  # links and paths Hermes cut out of the final reply
         self.copies: list[str] = []  # who else gets the reply
+        self.pictures: frozenset[tuple[int, str]] = frozenset()  # size and SHA-256 of those that came with it
+        self.screenshots: set[Path] = set()  # made by browser_exec in this turn
 
     def signal(self) -> None:
         with contextlib.suppress(RuntimeError):  # the loop is closed
@@ -147,7 +149,18 @@ class _Turn:
         with self._lock:
             self.closed = True
 
-    def owns(self, event: ToolProposed) -> bool:
+    def has_file(self, path: Path) -> bool:
+        """Whether this is a new screenshot or a picture of the mail. Hermes shows the model a copy in its own cache, under
+        another name, so what is in the file decides. A sandbox knows that cache under another path."""
+        if path in self.screenshots:
+            return True
+        if not path.exists() and self.home and "/cache/" in path.as_posix():
+            path = self.home / "cache" / path.as_posix().rpartition("/cache/")[2]
+        size = path.stat().st_size
+        return any(size == one for one, _ in self.pictures) and (
+            size, hashlib.sha256(path.read_bytes()).hexdigest()) in self.pictures
+
+    def owns(self, event: ToolProposed | ToolFinished) -> bool:
         """Whether a tool call belongs to this turn while it may still work. A turn that was stopped can go on for a
         moment, even when the next mail of the conversation is open already. A subagent has a session of its own."""
         if not self.began or self.closed or self.stopped or self.timed_out:
@@ -225,8 +238,12 @@ class GmailTransport:
             return await self._refuse("Gmail does not work in gateway proxy mode", retryable=False)
         if problem := await self._gate_problem(authorized):
             return await self._refuse(problem, retryable=False)
-        if problem := await asyncio.to_thread(routes.problem, self.settings, self.services):
-            return await self._refuse(f"Bad Gmail setting: {problem}", retryable=False)
+        try:
+            if problem := await asyncio.to_thread(launch_profile.problem, self.services):
+                return await self._refuse(problem, retryable=False)
+            await asyncio.to_thread(routes.check, self.settings, self.services)
+        except config.ConfigError as exc:
+            return await self._refuse(f"Bad Gmail setting: {exc}", retryable=False)
         self._client = GmailClient(self._account("gmail"))
         try:
             profile = await self._call(self._client.profile)
@@ -550,7 +567,7 @@ class GmailTransport:
     async def _ask(self, row: Row, thread: str, mail: Mail, copies: list[str]) -> Optional[str]:
         """The model's answer; "" when there is none to send; None while the gateway stops."""
         folder = self._downloads / tool_policy.request_id(row.gmail_id)
-        images, notes = await self._download(row, mail, folder)
+        images, notes, pictures = await self._download(row, mail, folder)
         turned_away = iter(self.TURNED_AWAY_SECONDS)
         try:
             while not self._closing.is_set():
@@ -562,8 +579,11 @@ class GmailTransport:
                 if not self.settings.writes_memory(row.sender):
                     await asyncio.to_thread(self._store.keep_private, thread)
                 turn = _Turn(row, routes.chat_id(self.settings, row.sender), thread, await self._home(row), self._store)
-                turn.copies = copies
-                if turn.home in _HOOKED:
+                turn.copies, turn.pictures = copies, pictures
+                if turn.home is not None and turn.home not in _HOOKED:  # for a moment while Hermes loads its plugins again
+                    logger.warning("[gmail] Mail %s cannot run: the plugin is not loaded in the profile for it, or runs in"
+                                   " a process of its own there (plugins.isolation: host)", row.gmail_id)
+                elif turn.home is not None:
                     await self._run(turn, _message_text(turn.request_id, mail, notes), images)
                 if turn.misrouted:
                     logger.error("[gmail] Mail %s arrived in the wrong profile and was not worked on", row.gmail_id)
@@ -595,10 +615,11 @@ class GmailTransport:
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._closing.wait(), seconds)
 
-    async def _download(self, row: Row, mail: Mail, folder: Path) -> tuple[list[Attachment], list[str]]:
+    async def _download(self, row: Row, mail: Mail, folder: Path
+                        ) -> tuple[list[Attachment], list[str], frozenset[tuple[int, str]]]:
         """Save the pictures for the model. Everything else is only named. For a model that sees nothing Hermes has a
         picture described before the turn, where no hook can refuse it, so the tool for that has to be allowed."""
-        images, notes = [], []
+        images, notes, pictures = [], [], set()
         left = self.settings.max_attachments if "vision_analyze" in self.settings.tools_for(row.sender).allow else 0
         for number, part in enumerate(mail.parts):
             problem = "not opened"
@@ -613,11 +634,12 @@ class GmailTransport:
                         path = folder / f"{number}-{part.filename}"
                         await asyncio.to_thread(self._save, path, data)
                         images.append(Attachment(str(path), part.mime_type))
+                        pictures.add((len(data), hashlib.sha256(data).hexdigest()))
                         problem = "picture, included"
                 except ApiError:
                     pass
             notes.append(f"{part.filename} ({part.mime_type}, {problem})")
-        return images, notes
+        return images, notes, frozenset(pictures)
 
     @staticmethod
     def _save(path: Path, data: bytes) -> None:
@@ -938,7 +960,15 @@ def _tool_problem(ctx: HookContext, origin: SessionOrigin, event: ToolProposed) 
     if turn is None or not turn.owns(event):
         return "This email is no longer open."
     return tool_policy.refusal(event.tool_name, event.args, settings.tools_for(sender), turn.request_id,
-                               ctx.services.profile_home, writes)
+                               ctx.services.profile_home, writes, turn.has_file)
+
+
+@plugin.on(tool_hooks.finished)
+def _note_screenshot(ctx: HookContext, event: ToolFinished) -> None:
+    """A model that sees nothing itself has the browser's screenshots described by vision_analyze."""
+    if (event.tool_name == "browser_exec" and (turn := _hook_turn(ctx)) is not None and turn.owns(event)
+            and (path := tool_policy.screenshot(event.result))):
+        turn.screenshots.add(path)
 
 
 @plugin.on(review_hooks.before_start)

@@ -2,20 +2,26 @@ name: gmail-platform
 label: Gmail
 # It is a platform, and `kind: platform` belongs here. But Hermes up to 1.1.2 then takes the two client variables
 # below for its own and refuses the sign-in (NousResearch/hermes-agent issue 151208). An installed plugin registers
-# its platform the same way with either kind. Back to `platform` when a released Hermes has the fix.
+# its platform the same way with either kind. What `standalone` costs:
+# - The Gmail card of the dashboard does not offer the variables below.
+# - A GMAIL_* line deleted from .env stays in force until the gateway is restarted.
+# - When the plugin fails to load while the gateway starts, Hermes does not try it again for the platform.
+# Back to `platform` when a released Hermes has the fix.
 kind: standalone
 version: 2.0.0
 requires_hermes: ">=1.1.0"
 description: >
   Gmail gateway adapter for Hermes Agent.
-  One email from an approved, authenticated sender runs one agent turn and gets
-  exactly one reply in the same thread. Mail from anybody else is ignored after a
-  look at its headers. New mail is announced by Pub/Sub or found by polling. Only
-  outbound connections are made.
+  One email from an approved, authenticated sender runs one agent turn and gets a
+  reply in the same thread: at most one, unless Google loses its answer to a send
+  and hides the sent mail for longer than 90 seconds. Mail from anybody else is
+  ignored after a look at its headers. New mail is announced by Pub/Sub or found by
+  polling. Only outbound connections are made.
 author: aiordanescu
 provides_hooks:
   - on_session_end
   - post_llm_call
+  - post_tool_call
   - pre_background_review
   - pre_llm_call
   - pre_tool_call
@@ -63,6 +69,9 @@ optional_env:
     password: false
   - name: GATEWAY_ALLOWED_USERS
     description: "Hermes' own setting, only read: when it is set, approved addresses must be in there too"
+    password: false
+  - name: GATEWAY_MULTIPLEX_PROFILES
+    description: "Hermes' own setting, only read: whether one gateway serves several profiles"
     password: false
   - name: GATEWAY_PROXY_URL
     description: "Hermes' own setting, only read: Gmail refuses to start in gateway proxy mode"
