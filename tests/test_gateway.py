@@ -150,7 +150,7 @@ class Gateway:
 
     def rows(self):
         path = next(self.home.glob("plugin-data/*/gmail.db"))
-        with sqlite3.connect(path) as conn:
+        with contextlib.closing(sqlite3.connect(path)) as conn:
             return {row[0]: row[1:] for row in conn.execute("SELECT gmail_id, state, reason, runs, sends FROM messages")}
 
     def state(self, gmail_id):
@@ -612,7 +612,11 @@ def test_a_command_does_not_see_the_client_secret(gmail, model, gateway):
     gw = gateway(extra={"tools": {"allow": ["terminal"], "commands": ["env"]}})
     mail = gmail.deliver(text="[[run env]]")
     finished(gw, mail)
-    shown = only_reply(gmail, mail).text
+    # Check everything the model saw, even if Hermes shortens the reply.
+    [result] = [json.loads(message["content"]) for body in model.requests
+                for message in body["messages"] if message["role"] == "tool"]
+    shown = result["output"]
+    assert "truncation_note" not in result and "OUTPUT TRUNCATED" not in shown
     assert "PATH=" in shown and "GMAIL_OAUTH_CLIENT_ID" in shown
     assert "GMAIL_OAUTH_CLIENT_SECRET" not in shown and CLIENT["GMAIL_OAUTH_CLIENT_SECRET"] not in shown
 
@@ -703,7 +707,7 @@ def test_a_store_of_version_1(gmail, model, gateway, layout):
            "References: <mail-3@example.com>\r\nX-Hermes-Reply-Id: r-1\r\n\r\nwritten by 1.x").encode()
     now = int(time.time())
     folder.mkdir(parents=True)
-    with sqlite3.connect(folder / "gmail.db") as conn:
+    with contextlib.closing(sqlite3.connect(folder / "gmail.db")) as conn, conn:
         conn.executescript((Path(__file__).parent / "store-1.1.0.sql").read_text())
         rows = [(seen, seen, "<mail-1@example.com>", ALICE, "sent", "", 1, 1, "r-0", None, "x", now, now, now),
                 (old, old, "", "", "ignored", "too_old", 0, 0, "", None, "", now, now, None),

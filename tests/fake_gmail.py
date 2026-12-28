@@ -449,7 +449,9 @@ class FakeGmail:
 
             def _gone(self):
                 """Whether the caller hung up. Nobody sends a second request here before the first is answered."""
-                return bool(select.select([self.connection], [], [], 0)[0])
+                poll = select.poll()
+                poll.register(self.connection, select.POLLIN)
+                return bool(poll.poll(0))
 
             def _hang_up(self):
                 self.close_connection = True

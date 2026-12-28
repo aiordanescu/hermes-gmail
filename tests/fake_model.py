@@ -110,7 +110,7 @@ class FakeModel:
         if name == "file":  # an answer that names a file which exists, and shows a picture
             return say(f"The report is at {rest} and the chart is ![chart](https://example.com/a.png) here.")
         if name == "run":  # interim text, then a tool, then the answer
-            return say(f"Done: {results[-1]['content'][:2000]}") if results else call(
+            return say(f"Done: {results[-1]['content']}") if results else call(
                 "Let me look at that first.", ("terminal", {"command": rest}))
         if name == "see":  # a picture: the one of the mail, or the one at that path
             path = rest or next(iter(re.findall(

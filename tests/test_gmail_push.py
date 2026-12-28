@@ -227,8 +227,7 @@ def test_nothing_is_read_from_a_subscription_of_another_topic(pubsub, subscriber
     assert pubsub.pulls == 0 and pubsub.acked == [] and subscriber.states == ["connecting", "wrong_topic"]
     assert "another topic than watch_topic" in caplog.text
     pubsub.topic = right
-    wait_for(lambda: ack_id in pubsub.acked)
-    assert subscriber.states[-1] == "streaming"
+    wait_for(lambda: ack_id in pubsub.acked and subscriber.states[-1] == "streaming")
 
 
 def test_a_sign_in_that_may_only_pull_still_works(pubsub, subscriber, caplog):
