@@ -17,10 +17,11 @@ from collections.abc import Callable, Iterable, Mapping
 from importlib import import_module
 from pathlib import Path
 
-from .config import FILE_TOOLS, SIMPLE_COMMAND_RE, ScriptRule, ToolRules, expand_path
+from .config import FILE_TOOLS, SIMPLE_COMMAND_RE, ConfigError, ScriptRule, ToolRules, expand_path
 
 
 MEMORY_TOOLS = frozenset({"memory", "skill_manage"})
+MEMORY_CLOSED = "Memory writes and skill edits are not allowed for this email conversation."
 
 
 def request_id(gmail_id: str) -> str:
@@ -29,15 +30,20 @@ def request_id(gmail_id: str) -> str:
 
 def refusal(tool_name: str, args: Mapping[str, object], rules: ToolRules, request_id: str, hermes_home: Path,
             writes_memory: bool, own_file: Callable[[Path], bool]) -> str | None:
-    """Why the call is refused, in words the model can act on. None: it may run. ``writes_memory`` alone decides about
-    the tools that leave something behind for later sessions, whatever the rules list. ``own_file`` says whether a file
+    """Why the call is refused, in words the model can act on. None: it may run. ``own_file`` says whether a file
     came with the mail or was made for it."""
     if tool_name in MEMORY_TOOLS:
-        return None if writes_memory else "Nothing from this sender's mail is kept, so memory and skills stay closed."
+        if not writes_memory:
+            return MEMORY_CLOSED
+        if tool_name == "memory":
+            return None
     if tool_name not in rules.allow:
         return f"The tool {tool_name} is not available for email."
     if tool_name == "terminal":
-        return _terminal(args, rules, request_id, hermes_home)
+        try:
+            return _terminal(args, rules, request_id, hermes_home)
+        except ConfigError as exc:
+            return str(exc)
     if tool_name == "browser_exec":
         return _browser(args, rules)
     if tool_name in FILE_TOOLS and tool_name not in rules.local_files:
@@ -82,12 +88,70 @@ def _surplus(args: Mapping[str, object], known: set[str]) -> str:
 # -- terminal -----------------------------------------------------------------
 
 
+def _exists(path: Path) -> bool:
+    """Unlike Path.exists(), propagate errors such as a parent we cannot search."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _check_path(path: Path, home: Path, setting: str) -> None:
+    """Walk each link as well as its target. A link in a skill can itself be replaced, even halfway down a chain."""
+    try:
+        skills = home.resolve() / "skills"
+        has_skills = _exists(skills)
+        folder = Path(path.anchor)
+        remaining = list(reversed(path.parts[1:]))
+        links = 0
+        while remaining:
+            if (folder == skills or (has_skills and _exists(folder) and folder.samefile(skills))
+                    or _exists(folder / "SKILL.md")):
+                raise ConfigError(f"tools.{setting}: move the file and any links to it outside every skill folder")
+            part = remaining.pop()
+            child = folder / part
+            if child.is_symlink():
+                links += 1
+                if links > 40:
+                    raise OSError
+                target = child.readlink()
+                if target.is_absolute():
+                    folder = Path(target.anchor)
+                    target = target.relative_to(target.anchor)
+                remaining.extend(reversed(target.parts))
+            else:
+                folder = folder.parent if part == ".." else child
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError(f"tools.{setting}: cannot check the path for skill folders") from exc
+
+
+def _check_command(command: str, home: Path) -> None:
+    for word in shlex.split(command):
+        if word.startswith("-") and "=" in word:
+            word = word.partition("=")[2]
+        path = Path(word)
+        if path.is_absolute():
+            _check_path(path, home, "commands")
+        elif "/" in word and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", word):
+            raise ConfigError("tools.commands: use absolute paths outside skill folders")
+
+
+def check_terminal(rules: ToolRules, home: Path) -> None:
+    """At connect and gmail check, once the profile that runs the mail is known."""
+    for rule in rules.scripts:
+        _check_path(expand_path(rule.path, home), home, "scripts")
+    for command in rules.commands:
+        _check_command(command, home)
+
+
 def _terminal(args: Mapping[str, object], rules: ToolRules, request_id: str, hermes_home: Path) -> str | None:
     if option := _surplus(args, {"command", "timeout"}):
         return f"For email the terminal takes only command and timeout, not {option}."
     command = args.get("command")
-    command = command.strip() if isinstance(command, str) else ""
+    command = command.strip(" ") if isinstance(command, str) else ""
     if command in rules.commands:
+        _check_command(command, hermes_home)
         return None
     # The shell fills in $HERMES_HOME. The name stays a visible placeholder here, so nothing else can use a $.
     plain, filled = re.subn(
@@ -98,12 +162,16 @@ def _terminal(args: Mapping[str, object], rules: ToolRules, request_id: str, her
     program, *words = shlex.split(plain)
     script = words[0] if words else ""
     if filled:
+        if not re.match('python3 +"', plain) and re.search(r"[\s*?\[]", str(hermes_home)):
+            return 'Put the script path with $HERMES_HOME in double quotes.'
         script = f"{hermes_home}{script.removeprefix('/HERMES_HOME')}"
     rule = _script_rule(script, rules.scripts, hermes_home) if program == "python3" else None
     if rule is None:
         scripts = (shlex.quote(str(expand_path(rule.path, hermes_home))) for rule in rules.scripts)
         allowed = [*sorted(rules.commands), *(f"python3 {path} ..." for path in scripts)]
         return f"For email the terminal runs only: {'; '.join(allowed) or 'nothing'}."
+    for path in {Path(script), expand_path(rule.path, hermes_home)}:
+        _check_path(path, hermes_home, "scripts")
     if rule.request_id_flag and not _has_request_id(words[1:], rule.request_id_flag, request_id):
         return f"Run the script with {rule.request_id_flag} {request_id}, exactly once."
     return None

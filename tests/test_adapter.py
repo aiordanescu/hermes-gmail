@@ -901,7 +901,7 @@ def test_the_tool_guard(gmail, make, store, tmp_path, monkeypatch):
 
     async def run():
         adapter, seen = make(tools={"allow": ["terminal"], "commands": ["date"]}, senders={
-            BOB: {"no_memory_writes": True, "tools": {"allow": ["web_search"]}}}), {}
+            BOB: {"no_memory_writes": True, "tools": {"allow": ["web_search", "skill_manage"]}}}), {}
 
         async def use_tools(message):
             here = of(message, tmp_path)
@@ -919,10 +919,10 @@ def test_the_tool_guard(gmail, make, store, tmp_path, monkeypatch):
             thread = module._session_thread(ALICE, mail)
             after = {fork: [name for name in ("terminal", "memory", "skill_manage") if propose(
                 ctx(thread=thread, home=tmp_path, fork=fork), name, command="date") is None] for fork in ("", "background_review")}
-            assert after == {"": [], "background_review": ["memory", "skill_manage"]}
+            assert after == {"": [], "background_review": ["memory"]}
             for sender in (BOB, "eve@example.net", ""):
                 assert propose(ctx(sender=sender, home=tmp_path, fork="background_review"), "memory")
-        assert seen[ALICE] == ["terminal", "memory", "skill_manage"] and seen[BOB] == ["web_search"]
+        assert seen[ALICE] == ["terminal", "memory"] and seen[BOB] == ["web_search"]
         assert seen["broken"] == "This tool is not available for email." and seen["elsewhere"] is None
         assert propose(ctx(home=tmp_path), command="date")  # no longer connected
     asyncio.run(run())
@@ -1094,7 +1094,8 @@ def test_the_look_back_at_a_conversation(gmail, make, store):
         return isinstance(module._before_review(where, event), SkipSkills)
 
     async def run():
-        async with Host().connected(make(senders={BOB: {"no_memory_writes": True}})):
+        tools = {"allow": ["skill_manage"]}
+        async with Host().connected(make(tools=tools, senders={BOB: {"no_memory_writes": True}})):
             assert not review(ctx()) and review(ctx(sender=BOB)) and not review(ctx(sender=BOB), "telegram")
         # A look back that Hermes put off until after the settings were changed
         adapter = make(senders={BOB: {"no_memory_writes": True}})
@@ -1102,9 +1103,21 @@ def test_the_look_back_at_a_conversation(gmail, make, store):
         async with host.connected(adapter):
             await reaches(store, gmail.deliver(sender=BOB))
         thread = host.messages[0].thread_id
-        async with Host().connected(make()):
+        async with Host().connected(make(tools=tools)):
             assert review(ctx(sender=BOB, thread=thread)) and not review(ctx(sender=BOB, thread="later"))
             assert propose(ctx(sender=BOB, thread=thread, fork="background_review", home="x"), "memory")
+        # A later opt-in must not turn the earlier conversation into a skill.
+        adapter = make(senders={BOB: {"tools": tools}})
+        host = Host(brain(adapter))
+        async with host.connected(adapter):
+            await reaches(store, gmail.deliver())
+            assert review(ctx()) and not review(ctx(sender=BOB))
+            assert propose(ctx(sender=BOB, fork="background_review"), "skill_manage") is None
+        thread = host.messages[0].thread_id
+        async with Host().connected(make(tools=tools)):
+            assert review(ctx(thread=thread)) and not review(ctx(thread="new"))
+            fork = ctx(thread=thread, fork="background_review")
+            assert propose(fork, "skill_manage") and propose(fork, "memory") is None
         assert review(ctx())  # not connected any more
     asyncio.run(run())
 
@@ -1280,6 +1293,18 @@ def test_a_profile_error_at_connect_needs_a_different_gateway(make, monkeypatch)
     assert not asyncio.run(host.connect(adapter))
     [(message, retryable)] = host.failures
     assert not retryable and "profile that started" in message and "of the default profile" not in message
+
+
+@pytest.mark.parametrize("kind", ["scripts", "commands"])
+def test_a_terminal_path_in_a_skill_stops_the_connection(make, tmp_path, kind):
+    folder = tmp_path / "external"
+    folder.mkdir()
+    (folder / "SKILL.md").touch()
+    entry = {"path": "$HERMES_HOME/external/run.py"} if kind == "scripts" else f"python3 {folder}/run.py"
+    host = Host()
+    assert not asyncio.run(host.connect(make(senders={BOB: {"tools": {"allow": ["terminal"], kind: [entry]}}})))
+    [(reason, retryable)] = host.failures
+    assert not retryable and f"tools.{kind}" in reason and "skill folder" in reason and "run.py" not in reason
 
 
 def test_a_route_still_works_with_older_hooks(make, tmp_path):

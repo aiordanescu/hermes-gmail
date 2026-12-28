@@ -578,6 +578,9 @@ class GmailTransport:
                     await asyncio.to_thread(lambda: self._store.release(row.gmail_id, ran=True))
                 if not self.settings.writes_memory(row.sender):
                     await asyncio.to_thread(self._store.keep_private, thread)
+                elif "skill_manage" not in self.settings.tools_for(row.sender).allow:
+                    # Reviews see the whole conversation. Keep the narrower restriction across restarts, too.
+                    await asyncio.to_thread(self._store.keep_private, "skills:" + thread)
                 turn = _Turn(row, routes.chat_id(self.settings, row.sender), thread, await self._home(row), self._store)
                 turn.copies, turn.pictures = copies, pictures
                 if turn.home is not None and turn.home not in _HOOKED:  # for a moment while Hermes loads its plugins again
@@ -649,8 +652,8 @@ class GmailTransport:
     # -- Running ------------------------------------------------------------
 
     def may_write(self, origin: SessionOrigin) -> bool:
-        """Whether this conversation may change memory and skills. Hermes looks back at the whole of it, so one mail
-        under ``no_memory_writes`` closes it for good, whatever the settings say later."""
+        """Whether this conversation may write memory, a prerequisite for skill edits. Hermes looks back at the whole
+        conversation, so one mail under ``no_memory_writes`` closes it for good, whatever the settings say later."""
         try:
             return (self.settings.admits(origin.user_id) and self.settings.writes_memory(origin.user_id)
                     and not self._store.is_private(origin.thread_id))
@@ -951,14 +954,27 @@ def _alive(ctx: HookContext) -> bool:
     return True
 
 
+def _skills_closed(transport: GmailTransport, origin: SessionOrigin) -> bool:
+    """The current rules and every earlier mail must allow edits, even for a delayed review."""
+    try:
+        return ("skill_manage" not in transport.settings.tools_for(origin.user_id).allow
+                or transport._store.is_private("skills:" + origin.thread_id))
+    except StoreError:
+        return True
+
+
 def _tool_problem(ctx: HookContext, origin: SessionOrigin, event: ToolProposed) -> Optional[str]:
     transport = _transport(origin)
     if transport is None:
         return "Gmail is not connected."
     settings, sender = transport.settings, origin.user_id
     writes = transport.may_write(origin)
+    if event.tool_name == "skill_manage" and writes and _skills_closed(transport, origin):
+        return "skill_manage is not allowed for this email conversation."
     if ctx.session.fork_origin:  # Hermes's look back at the conversation after a turn
-        return None if writes and event.tool_name in tool_policy.MEMORY_TOOLS else "Only for memory and skills."
+        if not writes:
+            return tool_policy.MEMORY_CLOSED
+        return None if event.tool_name in tool_policy.MEMORY_TOOLS else "Only memory and permitted skill edits during review."
     turn = transport.turns.get(origin.thread_id)
     if turn is None or not turn.owns(event):
         return "This email is no longer open."
@@ -976,12 +992,14 @@ def _note_screenshot(ctx: HookContext, event: ToolFinished) -> None:
 
 @plugin.on(review_hooks.before_start)
 def _before_review(ctx: HookContext, event: BackgroundReview) -> Optional[SkipSkills]:
-    """What a sender with ``no_memory_writes`` says must not become a skill."""
+    """Skip a skill-only review or leave just the memory pass of a combined review."""
     if event.platform != NAME:
         return None
     origin = _origin(ctx)
     transport = _transport(origin)
-    return None if transport and transport.may_write(origin) else SkipSkills()
+    if transport and transport.may_write(origin) and not _skills_closed(transport, origin):
+        return None
+    return SkipSkills()
 
 
 def _mailbox(services: Services, settings: PlatformSettings) -> Optional[str]:

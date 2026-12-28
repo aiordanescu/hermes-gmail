@@ -40,11 +40,12 @@ def test_without_rules_there_are_only_reading_tools(home):
     assert refusal("web_extract", {"urls": []}, home, allow=READING_TOOLS) is None
 
 
-@pytest.mark.parametrize("tool", ["memory", "skill_manage"])
-def test_only_the_switch_decides_about_memory(home, tool):
-    for allow in ((), (tool,)):
-        assert refusal(tool, {}, home, allow=allow, writes_memory=False)
-        assert refusal(tool, {}, home, allow=allow, writes_memory=True) is None
+def test_memory_and_skill_edits(home):
+    for allow in ((), ("memory",), ("skill_manage",), ("memory", "skill_manage")):
+        named = "skill_manage" in allow
+        for writes in (False, True):
+            assert (refusal("memory", {}, home, allow=allow, writes_memory=writes) is None) == writes
+            assert (refusal("skill_manage", {}, home, allow=allow, writes_memory=writes) is None) == (named and writes)
     assert refusal("write_file", {}, home, writes_memory=True)
 
 
@@ -137,6 +138,65 @@ def test_a_link_counts_as_what_it_points_to(home):
     (home / "trap.py").symlink_to(home / "scripts/other.py")
     assert terminal(f"python3 {home}/alias.py", home) is None
     assert terminal(f"python3 {home}/trap.py", home)
+
+
+@pytest.mark.parametrize("kind", ["scripts", "commands"])
+@pytest.mark.parametrize("location", ["parent", "grandparent", "link in", "link out", "chain", "profile", "alias", "case"])
+def test_terminal_checks_skill_folders_at_each_call(home, kind, location):
+    folder = home / ("skills" if location == "profile" else "external")
+    folder.mkdir()
+    script = folder / "scripts" / "run.py"
+    script.parent.mkdir()
+    script.touch()
+    path = script
+    if location == "alias":
+        (home / "skills").symlink_to(folder)
+    if location == "case":
+        folder.rename(home / "skills")
+        path = home / "SKILLS/scripts/run.py"
+        if not path.exists():  # case-sensitive filesystem
+            path = home / "skills/scripts/run.py"
+    if location in ("link out", "chain"):
+        script.unlink()
+        script.symlink_to(home / "scripts/deals.py")
+    if location in ("link in", "chain"):
+        path = home / "link.py"
+        path.symlink_to(script)
+    command = f'python3 "{path}"'
+    scripts = (ScriptRule(str(path), ""),) if kind == "scripts" else ()
+    commands = frozenset({command}) if kind == "commands" else frozenset()
+    rules = ToolRules(frozenset({"terminal"}), scripts, commands, frozenset())
+
+    def run():
+        return tool_policy.refusal("terminal", {"command": command}, rules, REQUEST, home, True, lambda path: False)
+
+    if location not in ("profile", "alias", "case"):
+        assert run() is None
+        ((script.parent if location == "parent" else folder) / "SKILL.md").touch()
+    assert "skill folder" in (run() or "")
+
+
+def test_the_script_path_in_the_call_and_the_rule_both_count(home):
+    (home / "skills").mkdir()
+    alias = home / "skills/alias.py"
+    alias.symlink_to(home / "scripts/deals.py")
+    assert "skill folder" in (terminal("python3 $HERMES_HOME/skills/alias.py", home) or "")
+    rules = ToolRules(frozenset({"terminal"}), (ScriptRule(str(alias), ""),), frozenset(), frozenset())
+    assert tool_policy.refusal("terminal", {"command": f"python3 {home}/scripts/deals.py"},
+                               rules, REQUEST, home, True, lambda path: False)
+
+
+def test_command_paths_that_depend_on_the_terminal_folder(home):
+    for word in ("skills/shop/run.py", "./run.py", "../run.py", "'~/run.py'", f"--file={home}/skills/run.py"):
+        command = f"python3 {word}"
+        rules = ToolRules(frozenset({"terminal"}), (), frozenset({command}), frozenset())
+        assert tool_policy.refusal("terminal", {"command": command}, rules, REQUEST, home, False, lambda path: False)
+
+
+def test_a_home_that_the_shell_would_split(home):
+    home = home / "two words"
+    assert terminal("python3 $HERMES_HOME/scripts/deals.py", home)
+    assert terminal('python3 "$HERMES_HOME/scripts/deals.py"', home) is None
 
 
 def test_a_folder_that_is_called_like_the_placeholder(home):

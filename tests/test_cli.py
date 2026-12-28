@@ -260,6 +260,44 @@ def test_check_finds_the_same_mailbox_in_another_store(ctx, previous, current):
         assert f"NOTE: {previous} still has a store" in result.text
 
 
+def test_check_looks_for_skills_in_the_profile_that_runs_the_mail(ctx):
+    from gmail import cli
+    root = ctx.services.profile_home
+    ctx.services.profile_home = root / "profiles/mail"
+    ctx.services.profiles.active = "mail"
+    ctx.services.extra["tools"] = {"allow": ["terminal"], "scripts": [{"path": "$HERMES_HOME/scripts/run.py"}]}
+    route = {"platform": "gmail", "bot_profile": "mail", "profile": "default"}
+    (root / "config.yaml").write_text(json.dumps({
+        "plugins": {"enabled": ["gmail-platform"]}, "multiplex_profiles": True, "profile_routes": [route]}))
+    for home, status in ((ctx.services.profile_home, 0), (root, 1)):
+        (home / "scripts").mkdir(parents=True)
+        (home / "scripts/SKILL.md").touch()
+        result = cli.check(ctx, {})
+        assert result.status == status, result.text
+    assert "tools.scripts" in result.text and "skill folder" in result.text
+
+
+@pytest.mark.parametrize("routed", [True, False])
+def test_check_covers_both_routes_of_an_allowed_domain(ctx, routed):
+    from gmail import cli
+    root = ctx.services.profile_home
+    mail = root / "profiles/mail"
+    ctx.services.profile_home = mail
+    ctx.services.profiles.active = "mail"
+    ctx.services.secrets["GMAIL_ALLOW_ALL_USERS"] = "true"
+    ctx.services.extra.update(allowed_domains=["example.org"], senders={
+        "@example.org": {"tools": {"allow": ["terminal"], "scripts": [{"path": "$HERMES_HOME/scripts/run.py"}]}},
+        "anybody@example.org": {"tools": {"allow": ["web_search"]}}})
+    route = {"platform": "gmail", "bot_profile": "mail", "user_id": "one@example.org", "profile": "default"}
+    (root / "config.yaml").write_text(json.dumps({
+        "plugins": {"enabled": ["gmail-platform"]}, "multiplex_profiles": True, "profile_routes": [route]}))
+    folder = (root if routed else mail) / "scripts"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").touch()
+    result = cli.check(ctx, {})
+    assert result.status == 1 and "tools.scripts" in result.text, result.text
+
+
 def test_check_reads_the_current_top_level_routes(ctx):
     from gmail import cli
     root = ctx.services.profile_home
@@ -287,7 +325,7 @@ def test_check_only_notes_a_different_version_in_a_routed_profile(ctx, target):
         home.mkdir(parents=True)
         (home / "config.yaml").write_text(json.dumps({"plugins": plugins}))
     manifest = home / "plugins/gmail-platform/plugin.yaml"
-    for version in (None, "2.0.0", "[", "1.1.0"):
+    for version in (None, "2.1.0", "[", "1.1.0"):
         if version:
             manifest.parent.mkdir(parents=True, exist_ok=True)
             manifest.write_text(f"name: gmail-platform\nversion: {version}\n")

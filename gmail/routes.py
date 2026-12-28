@@ -11,6 +11,7 @@ from hermes_sdk import Services
 from ruamel.yaml import YAML, YAMLError
 
 from .config import PLUGIN, ConfigError, Settings
+from .tool_policy import check_terminal
 
 _CLEAN = "/clean"
 _WEIGHTS = {"user_id": 16, "chat_id": 4}  # Hermes takes the most specific route
@@ -95,7 +96,7 @@ def home(settings: Settings, services: Services, sender: str, found: list) -> Pa
     root, own = root_home(services), services.profiles.active
     profile = _profile(found, own, chat_id(settings, sender), sender)
     if settings.ignores_rules(sender):
-        others = [one for one in _samples(settings) if not settings.ignores_rules(one)]
+        others = [one for one in _samples(settings, found) if not settings.ignores_rules(one)]
         if profile in {_profile(found, own, settings.address, one) for one in [sender, *others]}:
             raise ConfigError(
                 "ignore_rules needs a clean profile, one that runs no other mail, and a gateway.profile_routes entry for the"
@@ -129,7 +130,7 @@ def version_notes(settings: Settings, services: Services, found: list) -> list[s
     if not current:
         return []
     root, own = root_home(services), services.profiles.active
-    targets = {_profile(found, own, chat_id(settings, sender), sender) for sender in _samples(settings)}
+    targets = {_profile(found, own, chat_id(settings, sender), sender) for sender in _samples(settings, found)}
     notes = []
     for profile in sorted(targets - {own}):
         target = root if profile == "default" else root / "profiles" / profile
@@ -146,16 +147,25 @@ def _isolated(plugins: dict[str, Any]) -> bool:
     return str(plugins.get("isolation") or "").strip().lower() == "host"
 
 
-def _samples(settings: Settings) -> list[str]:
-    """Somebody for every entry of the lists."""
-    return [*settings.allow_from, *(f"anybody@{domain}" for domain in settings.allowed_domains),
-            # An exact entry may differ from its domain.
-            *(one for one in settings.senders if not one.startswith("@") and settings.admits(one))]
+def _samples(settings: Settings, found: list) -> set[str]:
+    """Cover each sender's rules in each possible profile, including routes for one address of a domain."""
+    people = set(settings.allow_from)
+    people.update(one for one in settings.senders if settings.admits(one))
+    people.update(route["user_id"] for route in found if isinstance(route, dict) and route.get("platform") == "gmail"
+                  and isinstance(route.get("user_id"), str) and settings.admits(route["user_id"]))
+    for domain in settings.allowed_domains:
+        # An exact sender or route must not mask the rules for the rest of this domain.
+        sample = f"anybody@{domain}"
+        while sample in people or sample == settings.address:
+            sample = "x" + sample
+        people.add(sample)
+    return people
 
 
 def check(settings: Settings, services: Services) -> list:
     """Return the routes for this connection. ConfigError when they are wrong for anybody the lists admit."""
     found = _routes(services)
-    for sender in _samples(settings):
-        home(settings, services, sender, found)
+    for sender in _samples(settings, found):
+        target = home(settings, services, sender, found)
+        check_terminal(settings.tools_for(sender), target)
     return found

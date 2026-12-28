@@ -909,6 +909,22 @@ def test_nothing_that_lies_around_on_the_host_is_used(gmail, model, gateway, tmp
 # -- Per sender: context, memory, tools -----------------------------------------
 
 
+def test_skill_edits_by_mail(gmail, gateway):
+    gw = gateway(start=False, extra={"senders": {BOB: {"tools": {"allow": ["skill_manage"]}}}})
+    del gw.config["platforms"]["gmail"]["extra"]["tools"]
+    gw.write_config()
+    gw.start()
+    for sender, name in ((ALICE, "by-default"), (BOB, "by-request")):
+        mail = gmail.deliver(sender=sender, text=f"[[skill {name}]]")
+        finished(gw, mail)
+        answer = only_reply(gmail, mail).text
+        files = list((gw.home / "skills").rglob(f"{name}/SKILL.md"))
+        if sender == ALICE:
+            assert "skill_manage is not allowed" in answer and not files, answer
+        else:
+            assert '"success": true' in answer and len(files) == 1, answer
+
+
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_two_profiles(gmail, model, gateway, layout):
     """alice has neither switch, bob both, carol only ``ignore_rules`` and dave only ``no_memory_writes``."""
@@ -922,8 +938,10 @@ def test_two_profiles(gmail, model, gateway, layout):
     gw = gateway(start=False, clean=look_back, mailbox=mailbox, routes=[*routes, *stray], extra={
         "allow_from": [ALICE, BOB, DAVE], "allowed_domains": ["example.org"], "senders": {
             BOB: {"ignore_rules": True, "no_memory_writes": True,
-                  "tools": {"allow": ["terminal", "memory", "vision_analyze"], "commands": ["echo only-for-bob"]}},
-            "@example.org": {"ignore_rules": True}, DAVE: {"no_memory_writes": True}}},
+                  "tools": {"allow": ["terminal", "memory", "skill_manage", "vision_analyze"], "commands": ["echo only-for-bob"]}},
+            "@example.org": {"ignore_rules": True, "tools": {
+                "allow": ["terminal", "skill_manage"], "commands": ["echo tool-output-7"]}},
+            DAVE: {"no_memory_writes": True}}},
         config=look_back)
     with (gw.home / ".env").open("a") as file:
         file.write("GMAIL_ALLOW_ALL_USERS=true\n")
@@ -942,15 +960,19 @@ def test_two_profiles(gmail, model, gateway, layout):
     skill, clean_skill = [bool(list((home / "skills").rglob("from-the-review"))) for home in (gw.homes[ordinary], gw.clean)]
     assert [name for name in senders if f"note from {name}" in memory] == ["alice"]
     assert [name for name in senders if f"note from {name}" in clean_memory] == ["carol"]
-    assert skill and clean_skill and "noted by the review" in memory and "noted by the review" in clean_memory
+    assert not skill and clean_skill and "noted by the review" in memory and "noted by the review" in clean_memory
     for name in senders:
         answer = only_reply(gmail, mails[name]).text
         # Not the system prompt: it has the memory of the profile, with what alice may have written by then.
         [results] = [results for messages, results in model.reviews if f"note from {name}" in str(messages[1:])]
-        if name in ("alice", "carol"):
+        if name == "alice":
+            assert '"success": true' in answer and len(results) == 2
+            assert '"success": true' in results[0] and '"success": true' not in results[1], results
+        elif name == "carol":
             assert '"success": true' in answer and all('"success": true' in result for result in results), (answer, results)
         else:
-            assert "is kept" in answer and not any('"success": true' in result for result in results), (answer, results)
+            assert "Memory writes and skill edits are not allowed" in answer, answer
+            assert not any('"success": true' in result for result in results), results
         # What the model saw of the agent it runs in, and which model that was
         asked = [body for body in model.requests if f"note from {name}" in str(body["messages"][1:])]
         bodies = [str(body["messages"]) for body in asked]

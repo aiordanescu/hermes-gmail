@@ -12,8 +12,8 @@ An agent with a mail address gets mail from strangers, and a sender's name and a
 - **A sender has to prove it.** The mail needs a valid DKIM signature of the sender's own domain, as Gmail itself recorded it, unless you relax that. A copied name or a signature of some other domain isn't enough.
 - **Strangers cost nothing.** Only the headers of a new mail are fetched. Text and attachments follow once the sender passed. For everybody else no model runs and nothing is sent.
 - **The model can't choose who gets mail.** It writes the text, and the plugin sends it: to the sender, and with `reply_to: all` to people on your list who were in To or Cc. `Reply-To` is ignored.
-- **Only reading tools, unless you allow more.** By default mail can search the web, look at its pictures and use installed skills. Every other tool, script and command has to be named. (Memory has a switch of its own, below.) Approval prompts are answered with no, and `/commands` in a mail are just text.
-- **Memory is up to you, per sender.** Start somebody without the agent's own context, keep their mail out of its memory, or both. See [What a sender gets](#what-a-sender-gets).
+- **Skill edits are off by default.** Mail can search the web, look at its pictures and read installed skills. You choose which other tools, scripts and commands it can use. Approval prompts are answered with no, and `/commands` in a mail are just text.
+- **Mail can write to memory by default.** You can keep a sender's mail out of memory, start them without the agent's own context, or both. See [What a sender gets](#what-a-sender-gets).
 - **Conversations stay apart.** Every sender and thread has a session of its own.
 - **Hermes keeps the Google sign-in.** The plugin never sees a password or token, and it doesn't use logins it finds on the machine. There is no public port and no webhook.
 - **A typo stops the channel** instead of quietly opening it: an unknown or empty setting is an error.
@@ -111,6 +111,15 @@ Gmail's watch every day and still looks by itself every 15 minutes. If push does
 A subscription is for one mailbox only: whoever reads a notification takes it away from the others. The plugin reads nothing from a subscription of another topic, and `status` reports a second mailbox of the same
 gateway on one subscription.
 
+### Coming from 2.0.0
+
+Stop the gateway and update the plugin in every profile that has it. Before restarting, check [Tools](#tools) in the mailbox profile.
+
+- Move any listed scripts out of skill folders, including those in `tools.commands`. Update the paths and use absolute paths in commands. A link inside a skill folder won't do.
+- If you want a sender's mail to change skills, add `skill_manage` to that sender's `tools.allow` and leave memory writes on. Otherwise leave it out.
+
+Run `hermes gmail check` in the mailbox profile, then start the gateway.
+
 ### Coming from 1.x
 
 Version 2.0 no longer reads token files, service account keys or Google's Application Default Credentials. Hermes signs in instead.
@@ -123,7 +132,7 @@ sign-ins and the settings go into the new profile.
    are in its JSON file.
 3. Run `hermes auth add gmail-platform:gmail` and, if you use push, `hermes auth add gmail-platform:pubsub`.
 4. Remove `token_file`, `client_secret_file` and `pubsub_credentials` from `config.yaml`. The plugin refuses to start while one of them is there.
-5. Run `hermes gmail check` and start the gateway.
+5. Follow [Coming from 2.0.0](#coming-from-200) for scripts and skill edits, then run `hermes gmail check` and start the gateway.
 
 Update the plugin in every profile that has it, for example `hermes -p mail-clean plugins update gmail-platform`.
 
@@ -199,7 +208,7 @@ With `allowed_domains`, every address of the domain can get a copy, including a 
 | Switch | What it does |
 | --- | --- |
 | `ignore_rules` | The session starts without the agent's own context, like `hermes chat --ignore-rules`: none of its `SOUL.md`, memory or recall |
-| `no_memory_writes` | Nothing from the mail gets into the agent's memory or skills, also not through the review Hermes runs after a turn |
+| `no_memory_writes` | Blocks memory writes and skill edits during the turn and the review afterwards, even if you listed `skill_manage` |
 
 Set them for everybody at the top level, or for one address or one `@domain` in `senders`. The entry for a sender wins.
 
@@ -330,17 +339,21 @@ On top of that, the plugin refuses every tool call that `tools` doesn't allow:
           allow: [web_search, web_extract, skill_view, browser_exec, terminal]
           commands: [date]
           scripts:
-            - {path: $HERMES_HOME/skills/shopping/scripts/search.py, request_id_flag: --request-id}
+            - {path: $HERMES_HOME/scripts/search.py, request_id_flag: --request-id}
           browser_blocked_hosts: [mail.google.com, accounts.google.com]
 ```
 
 `vision_analyze` and `video_analyze` can open any file that Hermes can read. For mail they are held to the mail's own pictures, web addresses and screenshots that `browser_exec` just reported (see [SECURITY.md](SECURITY.md)). `local_files: [vision_analyze]`
 under `tools` lifts that for a tool.
 
-`memory` and `skill_manage` are the exception: `no_memory_writes` alone decides about them, whatever `allow` says. Leave the toolsets `memory` and `skills` out of `platform_toolsets.gmail`
-if nobody should have them.
+Only `memory` goes by `no_memory_writes` alone. To let mail change skills, name `skill_manage` in `tools.allow` **and** allow memory writes for that sender.
+A sender's `tools` replaces all the common tool rules. Leave `memory` and `skills` out of `platform_toolsets.gmail` if nobody needs them.
 
-`terminal` runs only the listed commands and Python scripts, one at a time. In a script path, `$HERMES_HOME` is the home of the profile running that mail.
+The same limits apply when Hermes reviews the conversation afterwards.
+Once the rules block skill edits for a mail, they stay blocked for that sender's thread. Start a new thread to use a new permission.
+
+`terminal` runs only the listed commands and Python scripts, one at a time. Keep scripts and links to them outside the profile's `skills` folder and any folder with a `SKILL.md`.
+The plugin checks the paths at startup, in `hermes gmail check` and again at each call. In a script path, `$HERMES_HOME` is the home of the profile running that mail.
 Other variables, pipes and wildcards are refused. With `request_id_flag` a script gets the same id for all calls of one mail, for example to limit paid searches. Approval prompts are answered with no, because nobody is there to approve.
 
 ## One reply
@@ -375,8 +388,8 @@ When Gmail refuses the account as a whole, for example because the sign-in was r
   stored until the turn is over.
 - **Hermes keeps the conversations.** Like those of every channel they are in its session database, `state.db` of the profile that ran the mail: the text of the mail, the answer and the tool calls, also with
   `no_memory_writes`. Its log has the subject and the first words of every mail.
-- **Outside its own data** it reads `config.yaml` in `default`, in the mailbox profile and in each profile that runs mail. It also reads the scripts you name in `tools.scripts`,
-  and a picture the agent wants to open, to see whether it is one from the mail.
+- **Outside its own data** it reads `config.yaml` in `default`, in the mailbox profile and in each profile that runs mail. It checks the paths in `tools.scripts` and `tools.commands`
+  for links and parent folders with `SKILL.md`. It reads a picture the agent wants to open to see whether it came with the mail.
   `gmail check` reads the plugin's `plugin.yaml` in routed profiles to compare versions and checks other profiles' Gmail stores (`gmail.db`) for the same mailbox.
 - **Cost.** Every approved mail is at least one agent turn on your model. The Gmail API is free within its quota. Pub/Sub has a free monthly allowance, which one mailbox should stay far below;
   see [Google's prices](https://cloud.google.com/pubsub/pricing).
