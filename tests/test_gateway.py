@@ -4,6 +4,7 @@ Google's real host names over TLS. HTTPS_PROXY and a test CA bring them to the f
 access token that has run out."""
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -24,8 +25,9 @@ import pytest
 from conftest import ROOT
 from fake_gmail import CLIENT, FakeGmail, certificates
 from fake_model import text_of
-from fake_pubsub import FakePubSub
+from fake_pubsub import FakePubSub, service_key
 from gmail.config import FALLBACK_TEXT
+from gmail.service_account import KEY
 from harness import needs_hermes, wait_for
 from sign_ins import store_grant
 
@@ -536,6 +538,55 @@ def test_a_clean_stop_during_a_turn(gmail, model, gateway):
 # -- Push and commands ----------------------------------------------------------
 
 
+def test_service_account_push_and_commands(gmail, model, gateway):
+    bell = FakePubSub(gmail)
+    key, gmail.pubsub_public_key = service_key()
+    extra = {**PUSH, "poll_interval_seconds": 900, "pubsub_auth": "service_account",
+             "pubsub_key_sha256": hashlib.sha256(key.encode()).hexdigest()}
+    gw = gateway(start=False, mailbox="mail", extra=extra,
+                 env={"TEST_PUBSUB_PORT": str(urlsplit(gmail.root).port), KEY: "host-key"})
+    with (gw.home / ".env").open("a") as out:
+        out.write(f"{KEY}='{key}'\n")
+    try:
+        gw.start()
+        wait_for(lambda: bell.open or "Push does not work" in gw.plugin_log(), what="first pull")
+        assert bell.open, gw.plugin_log()
+        mail = gmail.deliver(text="[[say awake]]")
+        ack = bell.publish()
+        finished(gw, mail, timeout=20)
+        assert ack in bell.acked and only_reply(gmail, mail).text.strip() == "awake"
+        assert gw.hermes("gmail", "check")[0] == 0
+        assert gw.hermes("gmail", "renew")[0] == 0
+        assert len(gmail.watches) == 2
+        assert all("pubsub-refresh" not in request for request in gmail.requests)
+        assert "test-key-id" not in gw.log() and "Bearer ey" not in gw.log()
+        bell.consume = False
+        code, message = gw.hermes("gmail", "check")
+        assert code == 1 and "no_consume" in message and "auth add" not in message
+    finally:
+        bell.drop()
+
+
+def test_failed_service_account_still_polls(gmail, gateway):
+    bell = FakePubSub(gmail)
+    key, _ = service_key()
+    other, _ = service_key()
+    gw = gateway(start=False, extra={**PUSH, "pubsub_auth": "service_account",
+                                     "pubsub_key_sha256": hashlib.sha256(key.encode()).hexdigest()},
+                 env={KEY: other, "TEST_PUBSUB_PORT": str(urlsplit(gmail.root).port)})
+    store_grant(gw.plugin, gw.home, "pubsub", "pubsub-refresh-1")
+    gw.start()
+    wait_for(lambda: "Push does not work" in gw.plugin_log())
+    mail = gmail.deliver(text="[[say polled]]")
+    finished(gw, mail)
+    assert only_reply(gmail, mail).text.strip() == "polled"
+    assert bell.pulls == 0 and not any(call.path.startswith("/v1/") for call in gmail.calls)
+    for command in ("status", "check"):
+        code, message = gw.hermes("gmail", command)
+        assert code == 1 and KEY in message and "auth add" not in message
+        assert "test-key-id" not in message and "PRIVATE KEY" not in message
+
+
 def test_push_and_commands(gmail, model, gateway):
     bell = FakePubSub(gmail)
     try:
@@ -612,7 +663,10 @@ def test_hermes_loads_its_plugins_again(gmail, model, gateway):
 
 
 def test_a_command_does_not_see_the_client_secret(gmail, model, gateway):
-    gw = gateway(extra={"tools": {"allow": ["terminal"], "commands": ["env"]}})
+    gw = gateway(start=False, extra={"tools": {"allow": ["terminal"], "commands": ["env"]}})
+    with (gw.home / ".env").open("a") as out:
+        out.write(f"{KEY}=test-private-value\n")
+    gw.start()
     mail = gmail.deliver(text="[[run env]]")
     finished(gw, mail)
     # Check everything the model saw, even if Hermes shortens the reply.
@@ -621,6 +675,7 @@ def test_a_command_does_not_see_the_client_secret(gmail, model, gateway):
     shown = result["output"]
     assert "truncation_note" not in result and "OUTPUT TRUNCATED" not in shown
     assert "PATH=" in shown and "GMAIL_OAUTH_CLIENT_ID" in shown
+    assert KEY not in shown and "test-private-value" not in shown
     assert "GMAIL_OAUTH_CLIENT_SECRET" not in shown and CLIENT["GMAIL_OAUTH_CLIENT_SECRET"] not in shown
 
 
@@ -812,13 +867,21 @@ class Trap:
         self._socket.close()
 
 
-@pytest.mark.parametrize("signed_in", [True, False])
+@pytest.mark.parametrize("signed_in", [True, False, "service_account"])
 def test_nothing_that_lies_around_on_the_host_is_used(gmail, model, gateway, tmp_path, signed_in):
     """Logins, keys and endpoints of other tools, all of which would work here if somebody sent them."""
     bell, trap = FakePubSub(gmail), Trap()
     gmail.access_tokens |= {"planted-access", "pubsub-planted-access"}
     gmail.refresh_tokens |= {"planted-refresh", "pubsub-planted-refresh"}
     gw = gateway(start=False, extra={"poll_interval_seconds": 10, **PUSH})
+    if signed_in == "service_account":
+        secret, gmail.pubsub_public_key = service_key()
+        gw.config["platforms"]["gmail"]["extra"].update(
+            pubsub_auth="service_account", pubsub_key_sha256=hashlib.sha256(secret.encode()).hexdigest())
+        gw.write_config()
+        with (gw.home / ".env").open("a") as out:
+            out.write(f"{KEY}='{secret}'\n")
+        gw.env["TEST_PUBSUB_PORT"] = str(urlsplit(gmail.root).port)
     user = json.dumps({
         "type": "authorized_user", "token": "planted-access", "access_token": "planted-access",
         "refresh_token": "planted-refresh", "client_id": "planted-client", "client_secret": "planted-secret",
@@ -879,7 +942,8 @@ def test_nothing_that_lies_around_on_the_host_is_used(gmail, model, gateway, tmp
             assert log.read_text().splitlines()[0] == found
             log.unlink()
         if signed_in:
-            store_grant(gw.plugin, gw.home, "pubsub", "pubsub-refresh-1")
+            if signed_in is True:
+                store_grant(gw.plugin, gw.home, "pubsub", "pubsub-refresh-1")
             gw.start()
             wait_for(lambda: bell.open, what="the pull")
             mail = gmail.deliver(text="[[say mine]]")

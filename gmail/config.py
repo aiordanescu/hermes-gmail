@@ -102,6 +102,8 @@ class Settings:
     allowed_domains: frozenset[str]
     watch_topic: str
     subscription: str
+    pubsub_auth: str
+    pubsub_key_sha256: str
     poll_interval: int
     max_concurrency: int
     max_message_age: int
@@ -329,6 +331,13 @@ def load(extra: Mapping[str, object], hermes_home: Path) -> Settings:
     if bool(topic) != bool(subscription):
         raise ConfigError("watch_topic and subscription must be set together, or neither for polling only")
 
+    pubsub_auth = top.matching("pubsub_auth", re.compile("oauth|service_account"), "oauth or service_account", "oauth")
+    fingerprint = top.matching("pubsub_key_sha256", re.compile("[0-9a-f]{64}"), "a lowercase SHA-256 digest")
+    if fingerprint and pubsub_auth != "service_account":
+        raise ConfigError("pubsub_key_sha256 needs pubsub_auth service_account")
+    if pubsub_auth == "service_account" and not subscription:
+        raise ConfigError("pubsub_auth service_account needs watch_topic and subscription")
+
     senders = _senders(top, domains, hermes_home)
     fallback = top.texts("fallback")
     patterns = top.section("languages")
@@ -336,7 +345,7 @@ def load(extra: Mapping[str, object], hermes_home: Path) -> Settings:
 
     settings = Settings(
         address=address, allow_from=allow_from, allowed_domains=domains,
-        watch_topic=topic, subscription=subscription,
+        watch_topic=topic, subscription=subscription, pubsub_auth=pubsub_auth, pubsub_key_sha256=fingerprint,
         poll_interval=top.number("poll_interval_seconds", 900 if subscription else 300, 10, 86_400),
         max_concurrency=top.number("max_concurrency", 2, 1, 20),
         max_message_age=top.number("max_message_age_hours", 48, 1, 720) * 3600,

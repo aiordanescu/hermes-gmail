@@ -161,13 +161,29 @@ def test_check_of_push(ctx, gmail, hermes):
     assert cli.check(ctx, {}).status == 0, cli.check(ctx, {}).text
     bell.viewer = False
     result = cli.check(ctx, {})
-    assert result.status == 0 and "NOTE: The sign-in for pubsub may read messages of the subscription but not" in result.text
+    assert result.status == 0 and "NOTE: The subscription's topic was not compared" in result.text
     bell.fail(404)
     assert "The Pub/Sub subscription does not work (not_found): the subscription does not exist" in cli.check(ctx, {}).text
     bell.heal()
     bell.viewer, bell.topic = True, "projects/example-project/topics/other"
     assert "(wrong_topic)" in cli.check(ctx, {}).text and cli.check(ctx, {}).status == 1
     assert bell.pulls == 0 and bell.acked == []
+
+
+def test_service_account_diagnostics_never_suggest_pubsub_oauth(ctx, hermes):
+    from gmail import cli
+    from gmail.service_account import KEY
+    ctx.services.extra |= PUSH | {"pubsub_auth": "service_account", "pubsub_key_sha256": "a" * 64}
+    hermes.sign_in("pubsub", "pubsub-refresh-1")
+    made = store(ctx)
+    made.set_meta("watch_expiry", str(int(time.time() + 86_400) * 1000))
+    result = cli.check(ctx, {})
+    assert result.status == 1 and KEY in result.text and "missing_key" in result.text
+    for state in ("bad_credentials", "missing_key", "wrong_key", "key_rejected"):
+        made.set_meta("stream", state)
+        result = cli.status(ctx, {"json": True})
+        assert result.status == 1 and "auth add" not in result.text
+        assert json.loads(result.text)["pubsub_auth"] == "service_account"
 
 
 def test_status_says_how_to_repair_push(ctx):
@@ -377,7 +393,7 @@ def test_check_only_notes_a_different_version_in_a_routed_profile(ctx, target):
         home.mkdir(parents=True)
         (home / "config.yaml").write_text(json.dumps({"plugins": plugins}))
     manifest = home / "plugins/gmail-platform/plugin.yaml"
-    for version in (None, "2.1.0", "[", "1.1.0"):
+    for version in (None, "2.2.0", "[", "1.1.0"):
         if version:
             manifest.parent.mkdir(parents=True, exist_ok=True)
             manifest.write_text(f"name: gmail-platform\nversion: {version}\n")

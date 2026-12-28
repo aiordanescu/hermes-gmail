@@ -85,6 +85,19 @@ def certificates() -> Path:
     # Hermes takes the CAs for the token endpoint from certifi. This goes into PYTHONPATH of a Hermes under test.
     (folder / "sitecustomize.py").write_text(
         "import certifi, os\ncertifi.where = lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ca.pem')\n")
+    # Route the direct TLS connection into the test proxy too, without adding a proxy setting to the plugin.
+    with (folder / "sitecustomize.py").open("a") as out:
+        out.write("""
+if 'TEST_PUBSUB_PORT' in os.environ:
+    import http.client
+    original = http.client.HTTPSConnection.connect
+    def connect(connection):
+        if connection.host == 'pubsub.googleapis.com':
+            connection.host, connection.port = '127.0.0.1', int(os.environ['TEST_PUBSUB_PORT'])
+            connection.set_tunnel('pubsub.googleapis.com', 443)
+        original(connection)
+    http.client.HTTPSConnection.connect = connect
+""")
     return folder
 
 
@@ -144,6 +157,7 @@ class FakeGmail:
         self.codes: dict[str, str] = {}  # of the browser sign-in, with the PKCE challenge
         self.requests: list[str] = []  # every request as it came, for tests that look for what must not be there
         self.strangers: list[str] = []  # other hosts that somebody wanted to reach through the proxy
+        self.pubsub_public_key = None
         self.pubsub = None  # a FakePubSub puts itself here
         self.hidden: set[str] = set()  # "/threads" or "/messages": where sent mail does not show up yet
         self.rotate_to = ""  # the refresh token that the next refresh hands out
@@ -422,7 +436,18 @@ class FakeGmail:
                     if failure and failure.status and not failure.processed:
                         raise _Refused(failure.status, failure.reason)
                     token = self.headers.get("Authorization", "").removeprefix("Bearer ")
-                    if path != "/token" and token not in gmail.access_tokens:
+                    if path.startswith("/v1/") and gmail.pubsub_public_key is not None:
+                        import jwt
+                        try:
+                            claims = jwt.decode(token, gmail.pubsub_public_key, algorithms=["RS256"],
+                                                audience="https://pubsub.googleapis.com/",
+                                                issuer="bell@example.iam.gserviceaccount.com")
+                            assert claims["sub"] == claims["iss"] and claims["exp"] - claims["iat"] == 3600
+                            assert jwt.get_unverified_header(token)["kid"] == "test-key-id"
+                        except (jwt.PyJWTError, AssertionError, KeyError):
+                            raise _Refused(401, "authError")
+                        token = "pubsub-verified"
+                    elif path != "/token" and token not in gmail.access_tokens:
                         raise _Refused(401, "authError")
                     if path != "/token" and token.startswith("pubsub-") != path.startswith("/v1/"):
                         raise _Refused(403, "insufficientPermissions")
