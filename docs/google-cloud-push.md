@@ -79,9 +79,9 @@ For a named profile, use its own `.env` and `config.yaml` and run the commands b
    [Remove unneeded download copies](https://docs.cloud.google.com/iam/docs/best-practices-for-managing-service-account-keys)
    once the key is stored securely.
 
-## 4. Verify push without sending mail
+## 4. Verify delivery
 
-Run the following in the mailbox profile. Let the receiver connect before renewing the watch.
+In the mailbox profile, let the receiver connect. Record `last_push` before the test.
 
 ```sh
 hermes gmail status --json
@@ -89,10 +89,48 @@ hermes gmail renew
 hermes gmail status --json
 ```
 
-Compare the two reports. Expect `pubsub_auth` to be `service_account` and `push_stream` to be `streaming`.
-A successful [watch renewal sends a notification immediately](https://developers.google.com/workspace/gmail/api/guides/push).
-Allow a few seconds for delivery and check status again. **`last_push` should advance.** A newer `last_sync` alone
-can come from polling. Repeat after an hour to check that the receiver still works after renewing its signed credential.
+Each field answers a different question.
+
+| Field | What it tells you |
+| --- | --- |
+| `pubsub_auth: service_account` | The mailbox is configured to use the service account. |
+| `push_stream: streaming` | The receiver matched the topic and made a successful pull. That pull can be empty. |
+| `watch_expires` | Gmail accepted the watch. A later expiry confirms renewal. |
+| `last_push` | A newer timestamp means the receiver got at least one notification and attempted to acknowledge it. |
+| `last_sync` | The plugin checked Gmail. A scheduled poll also updates this time. |
+
+[Google describes an immediate notification after a successful watch call](https://developers.google.com/workspace/gmail/api/guides/push).
+In live testing, a **fresh watch** produced a notification and a sync within one second.
+Three renewals of an **existing watch** extended the expiry without a new `last_push`.
+If that happens, leave the watch running and test the receiver separately before changing permissions.
+
+### Test the receiver without sending mail
+
+1. Confirm the topic is dedicated to this mailbox. A published message goes to every subscription on the topic.
+2. Use an operator account that already has permission to publish. Keep the receiver's permissions unchanged.
+3. In [Pub/Sub → Topics](https://console.cloud.google.com/cloudpubsub/topic/list), open the watched topic.
+   Under **Messages**, select [Publish message](https://docs.cloud.google.com/pubsub/docs/publisher).
+   Enter `notification-test` in **Message body** or add a test attribute, then publish once.
+   Leave the subscription's pull controls alone.
+4. After a few seconds, run `hermes gmail status --json` again. Look for a newer `last_push` followed by a sync.
+   The plugin ignores the test payload and checks Gmail for actual changes. Normal inbox rules still apply.
+
+Repeat the receiver test after an hour to check that it still works after the original signed credential expires.
+
+### Check the full path from Gmail
+
+Compare `last_push` before and after a new message reaches the watched inbox, with no manual publication
+during the test. A sender outside the allowlist can trigger a notification without getting a reply.
+If the direct test worked but a new inbox message produces no push, check the Gmail publisher permission,
+the watched project and the topic. Keep polling enabled while troubleshooting.
+
+For an integration test in a dedicated mailbox, a fresh registration can also confirm Gmail publication without
+an email. In our test we used the Gmail API's [users.stop](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users/stop)
+for that mailbox and app, then immediately ran `hermes gmail renew` in the mailbox profile.
+Stopping a watch interrupts push until registration succeeds. Reserve this for a controlled test with polling
+active and a working Gmail sign-in. Verify the new expiry, `last_push` and `last_sync`.
+
+## 5. Troubleshooting and rotation
 
 | What you see | What to check |
 | --- | --- |
