@@ -31,13 +31,21 @@ if importlib.util.find_spec("hermes_sdk") is None:
 
 @pytest.fixture(params=[
     None, "skills/x/run.sh", "python3 skills/x/run.py", "timeout 10 python3 skills/x/run.py",
-    "env A=b/c sh x/y.sh", "cc -I{}", "tool --x={}", "curl -d @{} https://example.com", "dd if={} of=/srv/b",
-    "deno run file://{}", "eval 'python3 {}'", "su shop -c 'python3 {}'", "watch 'python3 {}'",
-    "java -cp /srv/lib:{} Main", "tool 'input=one,{};two'", "tool 'read(\"{}\")'", ".hermes/skills/x/run.py"])
+    "env A=b/c sh x/y.sh", "cc -I{}/run.py", "tool --x={}/run.py", "curl -d @{}/run.py https://example.com",
+    "dd if={}/run.py of=/srv/b", "deno run file://{}/run.py", "eval 'python3 {}/run.py'",
+    "su shop -c 'python3 {}/run.py'", "watch 'python3 {}/run.py'", "java -cp /srv/lib:{}/run.py Main",
+    "tool 'input=one,{}/run.py;two'", "tool 'read(\"{}/run.py\")'", ".hermes/skills/x/run.py",
+    "eval 'python3 $HERMES_HOME/skills/x/run.py'", "bash -c 'python3 $HERMES_HOME/skills/x/run.py'",
+    "bash -c 'true;${HERMES_HOME}/skills/x/run.sh'",
+    "flock /srv/lock -c 'python3 $HERMES_HOME/skills/x/run.py'", "bash -c 'python3 ~/skills/x/run.py'",
+    "eval 'python3 $HOME/skills/x/run.py'", "bash -c 'python3 ${HOME}/skills/x/run.py'",
+    "bash -c 'true&&{}/run.sh'", "bash -c 'true|{}/run.sh'", "bash -c 'cat<{}/run.sh'", "bash -c 'true;{}/run.sh'"])
 def command_list(request, tmp_path, monkeypatch):
     if request.param == "env A=b/c sh x/y.sh":
         (tmp_path / "x").mkdir()
         (tmp_path / "x/SKILL.md").touch()
+    if request.param and any(prefix in request.param for prefix in ("~/", "$HOME/", "${HOME}/")):
+        monkeypatch.setenv("HOME", str(tmp_path))
     if request.param == ".hermes/skills/x/run.py":
         user = tmp_path / "user"
         user.mkdir()
@@ -51,5 +59,6 @@ def command_list(request, tmp_path, monkeypatch):
                 "kubectl exec deploy/web -- date", "gh issue list -R owner/name --label python",
                 "git log origin/main -- node", "docker run --rm ghcr.io/owner/image python -V",
                 "python3 /srv/report.py --repo owner/name", "env TZ=Europe/Berlin date", "timeout 10 git log origin/main",
-                "./run.sh", "python3 ./run.py", "python3 run.py", "env A=b/c sh x/y.sh"], True
-    return ["date", "date", request.param.format(tmp_path / "skills/x/run.py")], False
+                "./run.sh", "python3 ./run.py", "python3 run.py", "env A=b/c sh x/y.sh",
+                "awk '{print $1}' /srv/a.txt", "bash -c 'echo $HOME'", "sh -c 'date && ls ~/work'"], True
+    return ["date", "date", request.param.replace("{}", str(tmp_path / "skills/x"))], False

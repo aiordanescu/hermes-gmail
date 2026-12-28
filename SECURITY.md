@@ -52,7 +52,9 @@ The mail is framed as untrusted content for the model. That helps, but a model c
 - Approval prompts are always answered with no.
 - A mail can't run Hermes commands such as `/new`, and with `no_memory_writes` Hermes writes nothing from it into its memory or skills.
 
-**Keep terminal scripts where mail cannot edit them.** `terminal` runs only the scripts and commands you list. The plugin checks paths and links, including paths in quoted commands and colon lists.
+**Keep terminal scripts where mail cannot edit them.** `terminal` runs only the scripts and commands you list. The plugin checks paths and links, even in quotes and colon lists.
+To catch mistakes in your own commands, it fills in `~`, `$HOME`, `${HOME}`, `$HERMES_HOME` and `${HERMES_HOME}` at the start of a path.
+It can't interpret shell code or see a path a command builds as it runs.
 Startup and `hermes gmail check` rule out the profile's `skills` folder, `skills.create_dir`, `skills.external_dirs` and folders with a `SKILL.md`, even with skill edits off.
 Each call checks `skills` and `SKILL.md` again. Absolute paths through folders the gateway can't read are refused.
 

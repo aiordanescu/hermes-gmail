@@ -215,6 +215,25 @@ def test_relative_command_paths_are_checked_again_at_each_call(home, monkeypatch
     assert all(map(check, commands))
 
 
+def test_deleted_gateway_folder(home, monkeypatch):
+    gone = home / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    assert terminal("date", home) is None
+    rules = ToolRules(frozenset({"terminal"}), (), ("skills/x/run.sh",), frozenset())
+    with pytest.raises(tool_policy.ConfigError, match="skill folder"):
+        tool_policy.check_terminal(rules, home)
+
+
+@pytest.mark.parametrize("bad", ["\0", "\ud800", "\udcff"])
+def test_invalid_terminal_folder_is_ignored(home, bad):
+    rules = ToolRules(frozenset({"terminal"}), (), ("date",), frozenset())
+    for cwd in (bad, f"{home}/skills/{bad}"):
+        tool_policy.check_terminal(rules, home, cwd=cwd)
+        assert tool_policy.refusal("terminal", {"command": "date"}, rules, REQUEST, home, False, lambda path: False, cwd) is None
+
+
 def test_non_paths_and_unreadable_relative_arguments(home):
     (home / "locked").mkdir(mode=0)
     try:

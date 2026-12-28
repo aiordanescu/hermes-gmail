@@ -44,6 +44,8 @@ def refusal(tool_name: str, args: Mapping[str, object], rules: ToolRules, reques
     if tool_name == "terminal":
         try:
             return _terminal(args, rules, request_id, hermes_home, cwd)
+        except _InSkillFolder as exc:
+            return exc.refusal
         except ConfigError as exc:
             return str(exc)
     if tool_name == "browser_exec":
@@ -88,6 +90,14 @@ def _surplus(args: Mapping[str, object], known: set[str]) -> str:
 
 
 # -- terminal -----------------------------------------------------------------
+
+
+class _InSkillFolder(ConfigError):
+    """Only the settings error names the local folder. The tool reply goes to the model."""
+
+    def __init__(self, setting: str, folder: Path):
+        self.refusal = f"tools.{setting}: move the script and any links to it out of the skill folder"
+        super().__init__(f"{self.refusal} {folder}")
 
 
 def _exists(path: Path) -> bool:
@@ -138,7 +148,7 @@ def _check_paths(paths: Iterable[Path], home: Path, setting: str, extra: tuple[P
                     for folder in _folders(candidate, checked):
                         if (str(folder).casefold() in missing or _exists(folder / "SKILL.md")
                                 or (existing and _exists(folder) and any(folder.samefile(root) for root in existing))):
-                            raise ConfigError(f"tools.{setting}: move the script and any links to it out of the skill folder")
+                            raise _InSkillFolder(setting, folder)
                 except OSError as exc:
                     # Relative arguments need not be files at all. An absolute path must be checkable.
                     if path.is_absolute() and not (bases and exc.errno == errno.ENAMETOOLONG):
@@ -147,22 +157,41 @@ def _check_paths(paths: Iterable[Path], home: Path, setting: str, extra: tuple[P
         raise ConfigError(f"tools.{setting}: use a path the gateway can check for skill folders") from exc
 
 
+def _inner_words(word: str) -> list[str]:
+    """The words of a command in quotes, as the shell that gets it would see them."""
+    lexer = shlex.shlex(word, posix=True, punctuation_chars=True)
+    lexer.whitespace_split, lexer.commenters = True, ""
+    try:
+        return list(lexer)
+    except ValueError:
+        return []
+
+
 def _check_command(command: str, home: Path, position: int, extra: tuple[Path, ...] = (), cwd: object = None) -> None:
     user = Path(os.path.expandvars("${HOME}"))
-    bases = {Path.cwd(), user, home}
+    try:
+        here = Path.cwd()
+    except OSError:  # deleted since the start
+        here = home
+    bases = {here, user, home}
     if isinstance(cwd, str) and (cwd := cwd.strip()) not in ("", ".", "auto", "cwd"):
         folder = user / cwd[2:] if cwd.startswith("~/") else expand_path(cwd, home)
-        bases.add(Path.cwd() / os.path.expandvars(str(folder)))
+        path = os.path.expandvars(str(folder))
+        if not re.search(r"[\0\ud800-\udfff]", path):
+            bases.add(here / path)
 
     # Check whole words for names with spaces, and pieces for quoted commands, options and path lists.
     pieces = set()
     for word in shlex.split(command):
-        pieces.add(word)
-        for value in re.split(r"""['"=:,;@()]+""", word):
-            pieces.add(value)
-            pieces.update(value.split())
+        for part in (word, *_inner_words(word)):
+            pieces.add(part)
+            for value in re.split(r"""['"=:,;@()]+""", part):
+                pieces.add(value)
+                pieces.update(value.split())
     pieces |= {part[2:] for part in pieces if re.match(r"^-[a-zA-Z]/", part)}
-    paths = (Path(piece) for piece in pieces if piece and "\0" not in piece)
+    # In quotes these are left for a second shell to fill in.
+    pieces = {re.sub(r"^(?:~|\$HOME|\$\{HOME\})(?=/)", lambda _: str(user), piece) for piece in pieces}
+    paths = (expand_path(piece, home) for piece in pieces if piece and "\0" not in piece)
     _check_paths(paths, home, f"commands entry {position}", extra, bases)
 
 

@@ -355,10 +355,11 @@ Once the rules block skill edits for a mail, they stay blocked for that sender's
 
 `terminal` runs only the listed commands and Python scripts, one at a time. Keep scripts and links to them outside the profile's `skills` folder, `skills.create_dir`, `skills.external_dirs`
 and any folder with a `SKILL.md`. In a script path, `$HERMES_HOME` is the home of the profile running that mail.
-Other variables, pipes and wildcards are refused. With `request_id_flag` a script gets the same id for all calls of one mail, for example to limit paid searches. Approval prompts are answered with no, because nobody is there to approve.
+Outside quotes, other variables, pipes and wildcards are refused. With `request_id_flag` a script gets the same id for all calls of one mail, for example to limit paid searches. Approval prompts are answered with no, because nobody is there to approve.
 
 In `tools.commands`, the gateway checks paths in quotes and colon lists too. It refuses unreadable absolute paths.
 Relative paths like `./run.sh` work outside skill folders. The check can't follow `cd` or a program's own change of folder.
+A second shell can run quoted text, so [review those commands carefully](SECURITY.md#what-a-mail-can-do).
 
 ## One reply
 

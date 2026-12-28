@@ -926,7 +926,7 @@ def test_the_tool_guard(gmail, make, store, tmp_path, monkeypatch):
             for sender in (BOB, "eve@example.net", ""):
                 assert propose(ctx(sender=sender, home=tmp_path, fork="background_review"), "memory")
         assert seen[ALICE] == ["terminal", "memory"] and seen[BOB] == ["web_search"]
-        assert "skill folder" in seen["cwd"]
+        assert "skill folder" in seen["cwd"] and str(tmp_path) not in seen["cwd"]
         assert seen["broken"] == "This tool is not available for email." and seen["elsewhere"] is None
         assert propose(ctx(home=tmp_path), command="date")  # no longer connected
     asyncio.run(run())
@@ -1334,8 +1334,9 @@ def test_terminal_folder_in_a_skill_of_the_routed_profile(make, tmp_path):
     a_profile(tmp_path, gateway={"multiplex_profiles": True, "profile_routes": [ORDINARY]}, terminal={"cwd": str(work)})
     host = Host()
     assert not asyncio.run(host.connect(make(profile="mail", tools={
-        "allow": ["terminal"], "commands": ["python3 run.py"]})))
-    assert "tools.commands entry 1" in host.failures[0][0] and "skill folder" in host.failures[0][0]
+        "allow": ["terminal"], "commands": ["date"]})))
+    [(reason, retryable)] = host.failures
+    assert not retryable and "tools.commands entry 1" in reason and "skill folder" in reason and str(work.parent) in reason
 
 
 def test_connect_checks_a_missing_script_in_the_routed_profile(make, tmp_path):
