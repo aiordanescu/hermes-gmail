@@ -41,6 +41,7 @@ if importlib.util.find_spec("hermes_sdk") is None:
     "eval 'python3 $HOME/skills/x/run.py'", "bash -c 'python3 ${HOME}/skills/x/run.py'",
     "bash -c 'true&&{}/run.sh'", "bash -c 'true|{}/run.sh'", "bash -c 'cat<{}/run.sh'", "bash -c 'true;{}/run.sh'",
     "bash -c 'python3 ${HERMES_HOME:-$HOME/.hermes}/skills/x/run.py'", "eval 'python3 ${HERMES_HOME%/}/skills/x/run.py'",
+    "bash -c 'python3 \"$H\"/skills/x/run.py'", "bash -c 'python3 \"${HERMES_HOME:-$HOME/.hermes}\"/skills/x/run.py'",
     "sh -c '$(hermes_home)/skills/x/run.sh'", "sh -c '`hermes_home`/skills/x/run.sh'", "sh -c '$H/skills/x/run.sh'"])
 def command_list(request, tmp_path, monkeypatch):
     if request.param == "env A=b/c sh x/y.sh":

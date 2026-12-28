@@ -183,7 +183,7 @@ def _check_command(command: str, home: Path, position: int, extra: tuple[Path, .
     # For a prefix only a second shell can fill in, also check the rest as a relative path.
     words = set(shlex.split(command))
     known = {"$HOME", "${HOME}", "$HERMES_HOME", "${HERMES_HOME}"}
-    prefix = re.compile(r"(\$(?:\w+|[!?@*$#-]|\{(?:[^{}]|\{\w+\})*\}|\([^)]*\))|`[^`]*`)/+")
+    prefix = re.compile(r"""(\$(?:\w+|[!?@*$#-]|\{(?:[^{}]|\{\w+\})*\}|\([^)]*\))|`[^`]*`)["']?/+""")
     words |= {prefix.sub(lambda m: m[0] if m[1] in known else "", word) for word in words}
 
     # Keep whole names with spaces as well as paths in quoted commands, options and lists.
