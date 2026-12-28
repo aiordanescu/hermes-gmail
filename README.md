@@ -10,6 +10,7 @@ Mail from anybody else is ignored: its text isn't read, no model runs, and nothi
 - **Every approved mail gets an answer.** When the model fails or stays silent, a fixed text of yours goes out instead.
 - **A session per sender and thread.** Two people, or two threads of one person, never share a conversation.
 - **Two switches per sender**: start without the agent's own context, and keep their mail out of the agent's memory. See [below](#what-a-sender-gets).
+- **Reply or reply all**, for everybody or per sender. A copy only goes to people on your list.
 - **Seconds, not minutes**: Gmail wakes the gateway through Pub/Sub. There is no public port and no webhook. Polling works too.
 - **Tables and links that read well on a phone**, with a plain-text version of the same answer.
 
@@ -46,7 +47,7 @@ Give the agent a mailbox of its own. Never use your personal one: the agent answ
 
 ### Push
 
-Without this the plugin polls once a minute. With it, Gmail tells the gateway about new mail within seconds. The topic and the subscription must be in the
+Without this the plugin polls every five minutes. With it, Gmail tells the gateway about new mail within seconds. The topic and the subscription must be in the
 same project as the OAuth client.
 
 ```sh
@@ -98,14 +99,15 @@ All under `platforms.gmail.extra`. An unknown key is an error, so a typo can't w
 | `allow_from`, `allowed_domains` | | See above |
 | `token_file`, `client_secret_file` | in the Hermes home | Google sign-in, only read |
 | `watch_topic`, `subscription`, `pubsub_credentials` | none | See [Push](#push) |
-| `poll_interval_seconds` | 900 with push, 60 without | How often to look without a notification |
+| `poll_interval_seconds` | 900 with push, 300 without | How often to look without a notification |
 | `max_concurrency` | 2 | Mails worked on at once. Mails of one thread always wait for each other |
 | `turn_timeout_minutes` | 60 | After this the turn is stopped and the fallback text is sent |
 | `max_message_age_hours` | 48 | Mail that is already older when the plugin first sees it isn't answered, for example after a long outage |
 | `max_attachments`, `max_attachment_bytes` | 10, 10 MiB | Images up to these limits are shown to the model, if `tools.allow` has `vision_analyze`. Other files are only named |
 | `instructions` | none | Text for the agent with every mail |
 | `ignore_rules`, `no_memory_writes` | `false` | See [What a sender gets](#what-a-sender-gets) |
-| `senders` | none | Per address or `@domain`: `name`, `instructions`, `fallback`, `tools`, `ignore_rules`, `no_memory_writes` |
+| `reply_to` | `sender` | Who gets the reply: `sender`, or `all`. See [Reply or reply all](#reply-or-reply-all) |
+| `senders` | none | Per address or `@domain`: `name`, `instructions`, `fallback`, `tools`, `ignore_rules`, `no_memory_writes`, `reply_to` |
 | `fallback` | a neutral English sentence | Text per language for when no answer came |
 | `languages`, `default_language` | none, `en` | A pattern per language, to choose the fallback text |
 | `tools` | reading tools only | See [Tools](#tools) |
@@ -119,6 +121,21 @@ All under `platforms.gmail.extra`. An unknown key is an error, so a typo can't w
         fallback: {en: "Sorry, I can't help with this right now.", de: "Das geht gerade leider nicht."}
         languages: {de: '\b(?:hallo|danke|bitte|ich|nicht)\b'}
 ```
+
+### Reply or reply all
+
+With `reply_to: all`, everybody in To and Cc of a mail who is in `allow_from` or `allowed_domains` gets a copy of the reply. Anybody else is left out, so a Cc can't make
+the agent write to strangers. The agent is told that others read its answer. There are no copies unless the exact `address` of the mailbox is in To or Cc, so not when the agent was in
+Bcc or was written to under an alias, and never more than 50. A To or Cc
+that can't be read gives no copies either; the log says so.
+
+The setting goes by who writes, not by who reads. A `reply_to` in `senders` wins for mail of that sender, and like all entries an address replaces the one of its `@domain`: repeat
+`reply_to` there. People who get a copy see what the agent wrote for the sender, with whatever it knows from its memory, also when they have `ignore_rules` themselves. If that is too
+much for a sender, leave that one at `sender`.
+
+Somebody who answers a copy starts a session of their own. So that the agent knows what they mean, quoted copies of its answers stay in the text of all mail once `all` is set anywhere.
+
+With `allowed_domains`, every address of the domain can get a copy, including a group with members outside. List the people in `allow_from` if you have such groups.
 
 ### What a sender gets
 

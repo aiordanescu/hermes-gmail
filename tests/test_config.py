@@ -29,7 +29,7 @@ def test_defaults():
     assert found.client_secret_file == HOME / "google_client_secret.json"
     assert (found.watch_topic, found.subscription, found.pubsub_mode, found.pubsub_file) == ("", "", "adc", None)
     assert (found.poll_interval, found.max_concurrency, found.max_message_age, found.turn_timeout) == (
-        60, 2, 48 * 3600, 3600)
+        300, 2, 48 * 3600, 3600)
     assert (found.authserv_id, found.accept_spf_only, found.ignore_rules, found.no_memory_writes) == (
         "mx.google.com", False, False, False)
     assert (found.tools.allow, found.tools.scripts, found.tools.commands) == (READING_TOOLS, (), frozenset())
@@ -212,6 +212,21 @@ def test_the_two_switches_are_independent_and_an_entry_wins(general, own, key):
 def test_a_switch_is_true_or_false(key, value):
     assert key in problem(**{key: value})
     assert key in problem(senders={"alice@example.com": {key: value}})
+
+
+def test_reply_to():
+    assert not settings().replies_to_all("alice@example.com") and not settings().copies_happen()
+    found = settings(allowed_domains=["example.org"], reply_to="all", senders={"@example.org": {"reply_to": "sender"}, "alice@example.com": {"name": "A"}})
+    assert found.replies_to_all("alice@example.com") and not found.replies_to_all("bob@example.org")
+    assert found.copies_happen()
+    found = settings(senders={"alice@example.com": {"reply_to": "all"}})
+    assert found.replies_to_all("Alice@example.com") and found.copies_happen()
+
+
+@pytest.mark.parametrize("value", ["ALL", "everybody", "sender,all", True, None, "", ["all"]])
+def test_a_bad_reply_to_is_refused(value):
+    assert "reply_to" in problem(reply_to=value)
+    assert "reply_to" in problem(senders={"alice@example.com": {"reply_to": value}})
 
 
 @pytest.mark.parametrize("senders", [

@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from email.errors import HeaderParseError
 from email.header import decode_header
+from email.utils import getaddresses
 from html.parser import HTMLParser
 from mimetypes import guess_extension
 from typing import Any
@@ -62,6 +63,21 @@ def one(headers: Sequence[tuple[str, str]], name: str) -> str | None:
     return values[0] if len(values) == 1 else None
 
 
+def recipients(headers: Sequence[tuple[str, str]]) -> tuple[list[str], bool]:
+    """The addresses in To and Cc as they stand there, and whether every header could be read. One that can't gives no
+    address at all. The sender wrote them, so they prove nothing."""
+    found: list[str] = []
+    readable = True
+    for value in (value for key, value in headers if key.strip().lower() in ("to", "cc")):
+        try:
+            addresses = [address for _, address in getaddresses([value]) if address]
+        except Exception:  # the parser of the standard library has no error of its own; deep nesting ends its stack
+            addresses = []
+        readable = readable and bool(addresses)
+        found += addresses
+    return found, readable
+
+
 def _decoded(value: str) -> str:
     """A header as one readable line."""
     if value.isascii():  # else Gmail decoded it already
@@ -86,14 +102,15 @@ def _characters(data: bytes, charset: str) -> str:
 # -- Text and attachments -----------------------------------------------------
 
 
-def parse(resource: Mapping[str, Any]) -> Mail:
+def parse(resource: Mapping[str, Any], *, keep_history: bool = False) -> Mail:
+    """``keep_history`` leaves the quoted copy of our own last mail in the text."""
     headers = header_list(resource)
     subject = _decoded(one(headers, "Subject") or "")
     body = _Body()
     text = body.read(resource.get("payload") or {})
     long = len(text) > 4 * MAX_TEXT_CHARS  # with more quoted history than anybody reads
     text = _tidy(text[:4 * MAX_TEXT_CHARS])
-    if not re.match(r"(?:fwd?|wg|tr|rv|enc|i)\s*:", subject, re.IGNORECASE):
+    if not keep_history and not re.match(r"(?:fwd?|wg|tr|rv|enc|i)\s*:", subject, re.IGNORECASE):
         text = _without_history(text, _mailboxes(headers))
     truncated = body.incomplete or long or len(text) > MAX_TEXT_CHARS
     if truncated:

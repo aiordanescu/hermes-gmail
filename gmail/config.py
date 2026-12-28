@@ -36,6 +36,7 @@ _DOMAIN_RE = re.compile(_DOMAIN)
 _ADDRESS_RE = re.compile(r"(?=[^@]{1,64}@)[a-z0-9_'+&=-]+(?:\.[a-z0-9_'+&=-]+)*@" + _DOMAIN)
 _TOPIC_RE = re.compile(r"projects/[a-z0-9.:-]+/topics/[A-Za-z][\w.~+%-]{2,254}")
 _SUBSCRIPTION_RE = re.compile(r"projects/[a-z0-9.:-]+/subscriptions/[A-Za-z][\w.~+%-]{2,254}")
+_REPLY_TO = (re.compile("sender|all"), "sender or all")
 _LANGUAGE_RE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?")
 _HOME_RE = re.compile(r"\$(?:HERMES_HOME|\{HERMES_HOME\})(?=/)")
 
@@ -81,6 +82,7 @@ class SenderProfile:
     ignore_rules: bool | None = None  # None, here and below: as for everybody
     no_memory_writes: bool | None = None
     tools: ToolRules | None = None
+    reply_to: str = ""  # "": as for everybody
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +112,7 @@ class Settings:
     ignore_rules: bool
     no_memory_writes: bool
     tools: ToolRules
+    reply_to: str  # "sender" or "all"
 
     def admits(self, address: str) -> bool:
         """The plugin's own gate: a listed address, or one at exactly a listed domain. Never the mailbox itself."""
@@ -134,6 +137,14 @@ class Settings:
         """Whether mail of this address may leave something in the agent's memory and skills."""
         own = self.sender(address).no_memory_writes
         return not (self.no_memory_writes if own is None else own)
+
+    def replies_to_all(self, address: str) -> bool:
+        """Whether the listed people in To and Cc of this sender's mail get a copy of the reply."""
+        return (self.sender(address).reply_to or self.reply_to) == "all"
+
+    def copies_happen(self) -> bool:
+        """Whether a reply can reach somebody besides the sender it was written for."""
+        return "all" in (self.reply_to, *(profile.reply_to for profile in self.senders.values()))
 
     def language(self, text: str) -> str:
         return next((name for name, pattern in self.languages if pattern.search(text)), self.default_language)
@@ -255,7 +266,8 @@ def _senders(top: _Section, domains: frozenset[str], hermes_home: Path) -> dict[
         tools = entry.section("tools") if "tools" in values else None
         profiles[address] = SenderProfile(
             entry.text("name"), entry.text("instructions"), entry.texts("fallback"), entry.flag("ignore_rules", None),
-            entry.flag("no_memory_writes", None), tools and _tools(tools, hermes_home))
+            entry.flag("no_memory_writes", None), tools and _tools(tools, hermes_home),
+            entry.matching("reply_to", *_REPLY_TO))
         entry.done()
     return profiles
 
@@ -322,7 +334,7 @@ def load(extra: Mapping[str, object], hermes_home: Path) -> Settings:
         token_file=top.path("token_file", hermes_home, "$HERMES_HOME/google_token.json"),
         client_secret_file=top.path("client_secret_file", hermes_home, "$HERMES_HOME/google_client_secret.json"),
         watch_topic=topic, subscription=subscription, pubsub_mode=mode, pubsub_file=pubsub_file,
-        poll_interval=top.number("poll_interval_seconds", 900 if subscription else 60, 10, 86_400),
+        poll_interval=top.number("poll_interval_seconds", 900 if subscription else 300, 10, 86_400),
         max_concurrency=top.number("max_concurrency", 2, 1, 20),
         max_message_age=top.number("max_message_age_hours", 48, 1, 720) * 3600,
         turn_timeout=top.number("turn_timeout_minutes", 60, 1, 1440) * 60,
@@ -333,6 +345,6 @@ def load(extra: Mapping[str, object], hermes_home: Path) -> Settings:
         instructions=top.text("instructions"), senders=senders, fallback=fallback, languages=languages,
         default_language=top.matching("default_language", _LANGUAGE_RE, "a language code", "en"),
         ignore_rules=top.flag("ignore_rules"), no_memory_writes=top.flag("no_memory_writes"),
-        tools=_tools(top.section("tools"), hermes_home))
+        tools=_tools(top.section("tools"), hermes_home), reply_to=top.matching("reply_to", *_REPLY_TO, "sender"))
     top.done()
     return settings

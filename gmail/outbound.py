@@ -1,7 +1,7 @@
 """The reply as a finished mail, and a check of what Gmail made of it."""
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from email import message_from_bytes, policy
 from email.message import EmailMessage
 from email.utils import formatdate, getaddresses
@@ -32,12 +32,15 @@ def without_files(answer: str, paths: Iterable[str]) -> str:
     return text.strip()
 
 
-def compose(address: str, to: str, mail: Mail, answer: str, reply_id: str) -> bytes:
-    """The complete reply to ``mail``. ``to`` is its authenticated sender; Reply-To and Cc of the mail play no part."""
+def compose(address: str, to: str, mail: Mail, answer: str, reply_id: str, copies: Sequence[str] = ()) -> bytes:
+    """The complete reply to ``mail``. ``to`` is its authenticated sender and ``copies`` are listed people; Reply-To of
+    the mail plays no part."""
     subject = " ".join(_CONTROL_RE.sub(" ", mail.subject).split())
     reply = EmailMessage(policy=_POLICY)
     reply["From"] = address
     reply["To"] = to
+    if copies:
+        reply["Cc"] = ", ".join(copies)
     reply["Subject"] = subject if subject.lower().startswith("re:") else f"Re: {subject}".strip()
     reply["Date"] = formatdate()
     if mail.message_id:
@@ -67,7 +70,7 @@ def mismatch(sent: Mapping[str, Any], raw: bytes, thread_id: str) -> str:
         return "not_in_sent"
     if sent.get("threadId") != thread_id:
         return "thread"
-    if found.get("cc") or found.get("bcc"):
+    if found.get("bcc") or sorted(addresses(found.get("cc", ()))) != sorted(addresses(wanted.get_all("Cc", []))):
         return "copies"
     for name in ("From", "To"):
         if addresses(found.get(name.lower(), ())) != addresses([wanted[name]]):

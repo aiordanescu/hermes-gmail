@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from gmail.gmail_parse import MAX_TEXT_CHARS, TRUNCATED_NOTE, header_list, html_to_text, one, parse
+from gmail.gmail_parse import MAX_TEXT_CHARS, TRUNCATED_NOTE, header_list, html_to_text, one, parse, recipients
 
 
 def encoded(data):
@@ -56,6 +56,27 @@ def test_header_list_and_one():
 def test_subject_is_one_readable_line(raw, subject):
     found = parse(message(part("text/plain", "x"), Subject=raw)).subject
     assert found == subject or raw == "=?utf-8?b?!!!?=" and "\n" not in found
+
+
+def test_recipients():
+    found = recipients([("To", 'Agent <Agent@example.com>, "Doe, Bob" <bob@example.com>'), ("CC", "BOB@example.com, eve@example.net"),
+                        ("cc", '"bob@example.com" <mallory@example.net>'), ("Bcc", "x@example.com"), ("Reply-To", "y@example.com"),
+                        ("From", "z@example.com")])
+    assert found == (["Agent@example.com", "bob@example.com", "BOB@example.com", "eve@example.net", "mallory@example.net"], True)
+    assert recipients([]) == ([], True) and recipients([("To", "undisclosed-recipients:;")]) == ([], False)
+
+
+@pytest.mark.parametrize("broken", ["(" * 2000 + ")" * 2000, "a:" * 5000, "", "bob@example.com <bob@example.com>"])
+def test_a_header_that_cannot_be_read_spoils_no_other(broken):
+    assert recipients([("Cc", broken), ("To", "agent@example.com")]) == (["agent@example.com"], False)
+
+
+@pytest.mark.parametrize("value", ["a@example.com," * 8_000, "(" * 100_000, '"' * 100_000, "<" * 100_000, "a@" * 50_000, "\\" * 100_000,
+                                   "(" * 50_000 + ")" * 50_000, "a:" * 50_000])
+def test_odd_recipients_take_no_time(value):
+    start = time.monotonic()
+    recipients([("Cc", value)])
+    assert time.monotonic() - start < 5
 
 
 def test_message_ids():
@@ -246,6 +267,10 @@ Here are three.
     OUTLOOK.replace("From", "De la").replace("Sent", "Trimis").replace("To:", "C\u0103tre:").replace("Subject", "Subiect")])
 def test_the_copy_of_our_own_mail_is_cut(text):
     assert plain(text, Subject="Re: Headphones") == "Thanks, and in black?"
+
+
+def test_the_copy_stays_on_request():
+    assert "Here are three." in parse(message(part("text/plain", GMAIL)), keep_history=True).text
 
 
 def test_our_address_comes_from_the_message():

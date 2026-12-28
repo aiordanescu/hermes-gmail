@@ -33,7 +33,10 @@ A Pub/Sub notification is only a reason to look. Nothing in it is believed.
 
 The mail is framed as untrusted content for the model. That helps, but a model can be talked into things, so the rest is code:
 
-- The reply goes to the authenticated sender in the same thread. `Reply-To`, `Cc` and anything the model writes can't change that. There is no way to send another mail.
+- The reply goes to the authenticated sender in the same thread. `Reply-To` and anything the model writes can't change that. There is no way to send another mail.
+- With `reply_to: all`, people in To and Cc get a copy, but only those on your lists, checked when the mail is taken up and again when the reply is written. Someone you remove
+  while a finished reply waits for Gmail still gets it. Nobody proves those headers: a listed sender can name any listed person there, and with `allowed_domains` also a group address
+  of that domain, whose members may be anybody.
 - Tools that `tools.allow` doesn't name are refused, also when the check itself fails. `terminal` runs only the scripts and commands you listed. `memory` and `skill_manage` go by
   `no_memory_writes` instead.
 - Marks such as `@file:notes.txt`, which Hermes replaces with the file before a turn, are made harmless. So a forwarded mail can't pull in files, folders or pages.
@@ -48,10 +51,11 @@ The mail is framed as untrusted content for the model. That helps, but a model c
 the model may find a way around it. Allow `browser_exec` only for people you trust, and only in a browser profile whose logins you would hand to them.
 
 **What the agent knows, it can tell.** `SOUL.md` and Hermes's built-in memory are in every prompt. Set `ignore_rules` for senders who shouldn't hear from them; their mail then runs in a profile that
-doesn't have them.
+doesn't have them. That is about their own mail. With `reply_to: all`, a listed person who is copied in also gets answers written for somebody else, from a session that has them.
 
 **What it reads, it can remember.** Set `no_memory_writes` for everybody whose mail shouldn't shape later answers to others. A memory provider that records every turn
-on its own isn't covered: switch that off in the provider, or use `ignore_rules` with a profile that has none.
+on its own isn't covered: switch that off in the provider, or use `ignore_rules` with a profile that has none. The switch covers that sender's own mail: with `reply_to: all`, somebody who
+got a copy and writes back quotes the answer into their own conversation, which may be remembered.
 
 ## Secrets and data
 

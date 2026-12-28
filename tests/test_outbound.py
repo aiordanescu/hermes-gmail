@@ -29,6 +29,20 @@ def test_the_headers():
     assert (mail[LOOP_HEADER], mail[REPLY_ID_HEADER]) == ("1", "r-1")
 
 
+def test_copies():
+    many = [f"person-{number}@example.com" for number in range(200)]
+    raw = outbound.compose(BOX, ALICE, asked(), "Fine.", "r-1", many)
+    mail = message_from_bytes(raw, policy=policy.default)
+    assert mail["To"] == ALICE and [one.addr_spec for one in mail["Cc"].addresses] == many
+    one = outbound.compose(BOX, ALICE, asked(), "Fine.", "r-1", many[:1])
+    for cc, problem in ((many[0].upper(), ""), (f"P <{many[0]}>", ""), (many[1], "copies"), (", ".join(many[:2]), "copies")):
+        assert outbound.mismatch(header("Cc", cc), one, "t") == problem
+    assert outbound.mismatch(SENT, one, "t") == "copies"
+    sent = header("Cc", many[0])
+    sent["payload"]["headers"].append({"name": "Bcc", "value": "eve@example.net"})
+    assert outbound.mismatch(sent, one, "t") == "copies"
+
+
 @pytest.mark.parametrize("subject, expected", [
     ("", "Re:"), ("Re: Hello", "Re: Hello"), ("RE: Hello", "RE: Hello"), ("Größe \u2028 für Ana", "Re: Größe für Ana"),
     ("Hello\r\nBcc: eve@example.net", "Re: Hello Bcc: eve@example.net")])

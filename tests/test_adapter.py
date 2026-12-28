@@ -553,6 +553,92 @@ def test_a_reply_that_gmail_changed_is_reported(gmail, make, store):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("extra, headers, copies", [
+    ({}, {"Cc": BOB}, None),
+    ({"reply_to": "all"}, {}, None),
+    ({"reply_to": "all"}, {"Cc": f"Bob <{BOB.upper()}>, eve@example.net, {ALICE}, agent@example.com"}, BOB),
+    ({"reply_to": "all"}, {"To": f"agent@example.com, {BOB}", "Cc": BOB}, BOB),
+    ({"reply_to": "all"}, {"To": BOB, "Cc": "Agent@example.com"}, BOB),
+    ({"reply_to": "all"}, {"To": BOB}, None),  # the agent was in Bcc
+    ({"reply_to": "all"}, {"Cc": [BOB, "(" * 480 + ")" * 480]}, BOB),
+    ({"reply_to": "all"}, {"To": "a:" * 2000, "Cc": BOB}, None),
+    ({"reply_to": "all"}, {"Cc": f'"{BOB}" <eve@example.net>', "Reply-To": BOB, "Bcc": BOB}, None),
+    ({"reply_to": "all", "allow_from": [ALICE, "kim@example.com"]}, {"Cc": "\u212aim@example.com"}, None),
+    ({"reply_to": "all", "senders": {ALICE: {"reply_to": "sender"}}}, {"Cc": BOB}, None),
+    ({"senders": {ALICE: {"reply_to": "all"}}}, {"Cc": BOB}, BOB)])
+def test_who_gets_the_reply(gmail, make, store, extra, headers, copies):
+    async def run():
+        adapter = make(**extra)
+        host = Host(brain(adapter))
+        async with host.connected(adapter):
+            await reaches(store, gmail.deliver(headers=headers))
+        [reply] = gmail.sent()
+        assert (reply.header("To"), reply.header("Cc"), reply.header("Bcc")) == (ALICE, copies, None)
+        assert ("also goes to 1 person," in host.messages[0].channel_prompt) is bool(copies)
+        assert BOB not in host.messages[0].channel_prompt
+    asyncio.run(run())
+
+
+def test_a_fallback_goes_to_the_same_people(gmail, make, store):
+    async def run():
+        adapter = make(reply_to="all", senders={BOB: {"name": "Bob"}})
+        host = Host(brain(adapter, answer=""))
+        async with host.connected(adapter):
+            await reaches(store, gmail.deliver(headers={"Cc": BOB}))
+        [reply] = gmail.sent()
+        assert reply.header("Cc") == BOB and FALLBACK_TEXT in reply.text
+        assert "also goes to Bob," in host.messages[0].channel_prompt
+    asyncio.run(run())
+
+
+def test_a_crowd(gmail, make, store):
+    async def run():
+        people = [f"p{number}@example.org" for number in range(60)]
+        adapter = make(reply_to="all", allowed_domains=["example.org"], senders={BOB: {"name": "Bob"}})
+        host = Host(brain(adapter))
+        async with host.connected(adapter):
+            await reaches(store, gmail.deliver(headers={"Cc": ", ".join([BOB, *people])}))
+        [reply] = gmail.sent()
+        assert reply.header("Cc").replace("\n", "").split(", ") == [BOB, *people[:49]]
+        assert "also goes to Bob, 49 more people," in host.messages[0].channel_prompt
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("extra, kept", [({}, False), ({"reply_to": "all"}, True), ({"senders": {ALICE: {"reply_to": "all"}}}, True)])
+def test_an_answer_to_a_copy_keeps_the_quote(gmail, make, store, extra, kept):
+    async def run():
+        adapter = make(**extra)
+        host = Host(brain(adapter))
+        async with host.connected(adapter):
+            await reaches(store, gmail.deliver(BOB, text=(
+                "Take the second one.\n\nOn Thu, Jan 1, 2026 at 10:00 AM Agent <agent@example.com> wrote:\n\n> 1. Tea\n> 2. Coffee\n")))
+        assert "Take the second one." in host.messages[0].text and ("2. Coffee" in host.messages[0].text) is kept
+    asyncio.run(run())
+
+
+def test_the_quote_does_not_choose_the_language(gmail, make, store):
+    async def run():
+        adapter = make(reply_to="all", languages={"de": "hallo"}, fallback={"en": "Sorry.", "de": "Leider nicht."})
+        async with Host(brain(adapter, answer="")).connected(adapter):
+            await reaches(store, gmail.deliver(BOB, text=(
+                "And in black?\n\nOn Thu, Jan 1, 2026 at 10:00 AM Agent <agent@example.com> wrote:\n\n> Hallo Alice\n")))
+        assert "Sorry." in gmail.sent()[0].text
+    asyncio.run(run())
+
+
+def test_a_copy_for_somebody_who_was_removed_meanwhile(gmail, make, store):
+    async def run():
+        adapter = make(reply_to="all")
+
+        async def remove(message):
+            make.extra["allow_from"] = [ALICE]  # in config.yaml
+        async with Host(brain(adapter, remove)).connected(adapter):
+            await reaches(store, gmail.deliver(headers={"Cc": BOB}))
+        [reply] = gmail.sent()
+        assert (reply.header("To"), reply.header("Cc")) == (ALICE, None)
+    asyncio.run(run())
+
+
 def test_a_sender_removed_before_the_reply_goes_out(gmail, make, store):
     async def run():
         adapter = make()
