@@ -945,7 +945,8 @@ def test_two_profiles(gmail, model, gateway, layout):
     assert skill and clean_skill and "noted by the review" in memory and "noted by the review" in clean_memory
     for name in senders:
         answer = only_reply(gmail, mails[name]).text
-        [results] = [results for messages, results in model.reviews if f"note from {name}" in str(messages)]
+        # Not the system prompt: it has the memory of the profile, with what alice may have written by then.
+        [results] = [results for messages, results in model.reviews if f"note from {name}" in str(messages[1:])]
         if name in ("alice", "carol"):
             assert '"success": true' in answer and all('"success": true' in result for result in results), (answer, results)
         else:
